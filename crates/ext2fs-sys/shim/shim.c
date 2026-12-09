@@ -76,3 +76,16 @@ unsigned int getuid(void) { return 0; }
 unsigned int geteuid(void) { return 0; }
 unsigned int getgid(void) { return 0; }
 unsigned int getegid(void) { return 0; }
+
+/* libext2fs' journal code (compiled from e2fsprogs' debugfs sources) needs
+ * libuuid's uuid_is_null(); only this entry point is used, and pulling in
+ * lib/uuid/isnull.c would drag in uuidP.h and the rest of the library. */
+int uuid_is_null(const unsigned char *uu)
+{
+	int i;
+
+	for (i = 0; i < 16; i++)
+		if (uu[i])
+			return 0;
+	return 1;
+}

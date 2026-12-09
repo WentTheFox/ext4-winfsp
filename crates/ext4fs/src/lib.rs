@@ -10,6 +10,7 @@ pub mod fs;
 pub mod inode;
 pub mod io;
 pub mod iomanager;
+pub mod journal;
 pub mod parttab;
 pub mod superblock;
 

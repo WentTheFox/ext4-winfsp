@@ -3,7 +3,6 @@
 //! with `e2fsck -fn` (via WSL when running on Windows) and by reopening the
 //! image.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -87,8 +86,17 @@ fn wsl_path(path: &Path) -> String {
 
 /// Run `e2fsck -fn` on the image.  Returns false when WSL is unavailable.
 fn fsck(path: &Path) -> bool {
+    fsck_with(path, "-fn", false)
+}
+
+/// Run `e2fsck -fy` (i.e. allow repairs, including journal replay).
+fn fsck_repair(path: &Path) -> bool {
+    fsck_with(path, "-fy", true)
+}
+
+fn fsck_with(path: &Path, flag: &str, may_repair: bool) -> bool {
     let output = Command::new("wsl")
-        .args(["e2fsck", "-fn", &wsl_path(path)])
+        .args(["e2fsck", flag, &wsl_path(path)])
         .output();
     match output {
         Ok(out) => {
@@ -97,9 +105,13 @@ fn fsck(path: &Path) -> bool {
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
+            // e2fsck exits 1 when it corrected something (`-fy` after a
+            // journal replay always does); 0 is "nothing to do", and 2 also
+            // means corrected (with a reboot request).
+            let acceptable = |code: i32| code == 0 || (may_repair && (code == 1 || code == 2));
             assert!(
-                out.status.success(),
-                "e2fsck failed on {}:\n{text}",
+                out.status.code().is_some_and(acceptable),
+                "e2fsck {flag} failed on {}:\n{text}",
                 path.display()
             );
             true
@@ -242,7 +254,9 @@ fn marks_volume_dirty_while_mounted() {
         let sb = ext4fs::superblock::read_superblock(&mut other).unwrap();
         assert!(!sb.is_clean(), "RW mount must mark the volume dirty");
         assert_eq!(sb.mount_count, before.mount_count + 1);
-        fs.flush().unwrap();
+        // Leave work pending so the drop path has to commit it (the WinFsp
+        // mount only ever exits through `Drop`, without an explicit flush).
+        fs.create_file(2, b"pending.txt", 0o644, 0, 0).unwrap();
     }
 
     let mut other = FileBackend::open(&work, true).unwrap();
@@ -251,38 +265,122 @@ fn marks_volume_dirty_while_mounted() {
 }
 
 #[test]
-fn refuses_dirty_marker_recovery() {
-    // Simulate a filesystem with needs_recovery set; RW open must be refused,
-    // RO open must still work (the journal is simply not replayed).
+fn replays_a_journal_that_needs_recovery() {
+    // A filesystem marked "needs recovery" used to be refused; it now gets
+    // its journal replayed at mount.  Produce that state the way a crash
+    // would: mount RW (which sets the flag) and vanish without unmounting.
     let Some(src) = image("default.img") else {
         return;
     };
     let dir = TempDir::new().unwrap();
     let work = fresh_copy(&src, &dir, "needs-recovery.img");
-    {
-        use std::io::{Seek, SeekFrom};
-        let mut f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&work)
-            .unwrap();
-        // s_feature_incompat at 0x60; set RECOVER (0x4).
-        f.seek(SeekFrom::Start(1024 + 0x60)).unwrap();
-        let mut buf = [0u8; 4];
-        std::io::Read::read_exact(&mut f, &mut buf).unwrap();
-        let bits = u32::from_le_bytes(buf) | 0x4;
-        f.seek(SeekFrom::Start(1024 + 0x60)).unwrap();
-        f.write_all(&bits.to_le_bytes()).unwrap();
+    let fs = open_rw(&work);
+    std::mem::forget(fs);
+
+    let sb = {
+        let mut backend = FileBackend::open(&work, true).unwrap();
+        ext4fs::superblock::read_superblock(&mut backend).unwrap()
+    };
+    assert!(
+        sb.needs_recovery(),
+        "a crash must leave the recovery flag set"
+    );
+    assert!(!sb.is_clean(), "a crash must leave the fs marked in use");
+
+    let mut fs = open_rw(&work);
+    assert_eq!(fs.lookup(2, b"lost+found").unwrap(), Some(11));
+    fs.flush().unwrap();
+    drop(fs);
+    if fsck(&work) {
+        let sb = {
+            let mut backend = FileBackend::open(&work, true).unwrap();
+            ext4fs::superblock::read_superblock(&mut backend).unwrap()
+        };
+        assert!(sb.is_clean(), "a clean unmount must leave the fs clean");
+        assert!(!sb.needs_recovery());
     }
-    let backend = FileBackend::open(&work, false).unwrap();
-    let err = Fs::open(
-        Box::new(backend),
-        MountOptions {
-            read_only: false,
-            force: false,
-        },
-    )
-    .err()
-    .expect("must refuse");
-    assert!(format!("{err}").contains("recovery"), "{err}");
+}
+
+#[test]
+fn a_large_data_write_survives_a_crash() {
+    // File contents take a shortcut straight to their final blocks (ext4
+    // `data=ordered`), while everything `ext2fs_file_write` touches as
+    // metadata -- notably the inode table block and extent tree blocks -- is
+    // still journalled.  Crash after the commit record and let e2fsck replay
+    // it: the metadata must be consistent and the data must be there.
+    for image_name in ["default.img", "block-4k.img"] {
+        let Some(src) = image(image_name) else {
+            continue;
+        };
+        let dir = TempDir::new().unwrap();
+        let work = fresh_copy(&src, &dir, "big.img");
+
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let mut fs = open_rw(&work);
+        let ino = fs.create_file(2, b"big.bin", 0o644, 0, 0).unwrap();
+        {
+            let mut file = fs.open_file(ino, true).unwrap();
+            // Several calls, so the file grows across several transactions and
+            // the later ones are pure data writes into existing extents.
+            for chunk in data.chunks(70_000) {
+                let offset = (chunk.as_ptr() as usize - data.as_ptr() as usize) as u64;
+                file.write_at(offset, chunk).unwrap();
+            }
+        }
+        fs.set_crash_after_commit(true);
+        assert!(
+            fs.flush().is_err(),
+            "the simulated crash must surface as an error"
+        );
+        std::mem::forget(fs);
+
+        if !fsck_repair(&work) {
+            return;
+        }
+        assert!(fsck(&work), "replayed image is still not clean");
+        let mut fs = open_ro(&work);
+        let ino = lookup(&mut fs, 2, b"big.bin");
+        assert_eq!(read_file(&mut fs, ino), data);
+    }
+}
+
+#[test]
+fn a_committed_but_uncheckpointed_transaction_is_replayed() {
+    // Simulate a crash: write a file, let the transaction reach the journal,
+    // and skip the checkpoint.  e2fsck must recover it.  Both superblock
+    // locations are exercised (1 KiB blocks put it at block 1, 4 KiB blocks
+    // at offset 1024 inside block 0).
+    for image_name in ["default.img", "block-4k.img"] {
+        let Some(src) = image(image_name) else {
+            continue;
+        };
+        let dir = TempDir::new().unwrap();
+        let work = fresh_copy(&src, &dir, "crash.img");
+
+        let mut fs = open_rw(&work);
+        let ino = fs.create_file(2, b"survivor.txt", 0o644, 0, 0).unwrap();
+        {
+            let mut file = fs.open_file(ino, true).unwrap();
+            file.write_at(0, b"written before the crash\n").unwrap();
+        }
+        fs.set_crash_after_commit(true);
+        let result = fs.flush();
+        assert!(
+            result.is_err(),
+            "the simulated crash must surface as an error"
+        );
+        // Leave the filesystem exactly as the crashed process would: no
+        // clean unmount, no second chance to checkpoint.
+        std::mem::forget(fs);
+
+        if !fsck_repair(&work) {
+            return;
+        }
+        // After the replay the image must be completely clean.
+        assert!(fsck(&work), "replayed image is still not clean");
+
+        let mut fs = open_ro(&work);
+        let ino = lookup(&mut fs, 2, b"survivor.txt");
+        assert_eq!(read_file(&mut fs, ino), b"written before the crash\n");
+    }
 }

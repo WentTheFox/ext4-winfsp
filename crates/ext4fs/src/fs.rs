@@ -13,10 +13,33 @@ use crate::error::{check, Error, Result};
 use crate::inode::{Inode, Timestamp};
 use crate::io::Backend;
 use crate::iomanager;
+use crate::journal::Journal;
 use crate::superblock::{
     self, Superblock, EXT2_VALID_FS, INCOMPAT_CASEFOLD, INCOMPAT_ENCRYPT, INCOMPAT_JOURNAL_DEV,
-    RO_COMPAT_VERITY,
+    INCOMPAT_RECOVER, RO_COMPAT_VERITY,
 };
+
+extern "C" {
+    /// Journal replay, from e2fsprogs' `debugfs/journal.c` (see the
+    /// `ext2fs-sys` build).  It reopens the filesystem, so the caller must
+    /// refresh everything it cached.
+    fn ext2fs_run_ext3_journal(fs: *mut sys::ext2_filsys) -> sys::errcode_t;
+}
+
+/// Commit buffered writes once this many bytes are waiting.  Small
+/// operations are batched; a crash then loses at most this much recent work,
+/// while the filesystem stays consistent.
+///
+/// Larger batches mean fewer device cache drains: a cheap USB stick needs a
+/// full `SYNCHRONIZE CACHE` per journal commit, so the whole batch is written
+/// at the stick's sustained rate once rather than in many small pieces.
+const COMMIT_THRESHOLD: usize = 32 * 1024 * 1024;
+
+/// How long a handle close may leave writes buffered before they are
+/// committed.  A bulk copy closes a handle per file; draining the device once
+/// per file costs more than the copy itself, while Windows never promises
+/// durability on close (only `FlushFileBuffers` does).
+const CLOSE_COMMIT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How a filesystem should be opened.
 #[derive(Debug, Clone, Copy, Default)]
@@ -62,6 +85,13 @@ pub struct Fs {
     backend_size: u64,
     /// Set when the superblock was marked dirty by this mount.
     marked_dirty: bool,
+    /// Registry slot of the backend behind `raw`.
+    id: u64,
+    /// Whether transactions are being written to the journal.
+    journaled: bool,
+    /// When the last commit drained the device, used to coalesce the flushes
+    /// that handle closes would otherwise trigger.
+    last_commit: Option<std::time::Instant>,
 }
 
 // SAFETY: libext2fs is not thread-safe.  `Fs` is only ever accessed through
@@ -85,6 +115,13 @@ impl Fs {
             );
         }
         if !want_rw {
+            if sb.needs_recovery() {
+                return MountDecision::Refuse(
+                    "the journal needs recovery; mount read/write once to replay it, \
+                     or run e2fsck on it"
+                        .into(),
+                );
+            }
             return MountDecision::ReadOnly("mounted read-only".into());
         }
         if sb.feature_incompat & INCOMPAT_ENCRYPT != 0 {
@@ -108,11 +145,14 @@ impl Fs {
             ));
         }
         if sb.needs_recovery() {
-            return MountDecision::Refuse(
-                "the journal needs recovery (unclean shutdown); run e2fsck on it first \
-                 (e.g. `wsl e2fsck -fy <image>`)"
-                    .into(),
-            );
+            if !sb.has_journal() {
+                return MountDecision::Refuse(
+                    "the superblock claims the journal needs recovery but there is no journal"
+                        .into(),
+                );
+            }
+            // `open` replays the journal before the first write.
+            return MountDecision::ReadWrite;
         }
         if !sb.is_clean() {
             return MountDecision::Refuse(
@@ -187,18 +227,135 @@ impl Fs {
             decision,
             backend_size,
             marked_dirty: false,
+            id,
+            journaled: false,
+            last_commit: None,
         };
+        unsafe { iomanager::set_block_size(fs.raw, blocksize) };
 
         if !read_only {
-            check(unsafe { sys::ext2fs_read_bitmaps(raw) })?;
+            if fs.superblock.needs_recovery() {
+                fs.replay_journal()?;
+            }
+            check(unsafe { sys::ext2fs_read_bitmaps(fs.raw) })?;
+            // Only the primary superblock and group descriptor block need to
+            // be written; backup copies are not worth the I/O here.
+            unsafe {
+                (*fs.raw).flags |= sys::EXT2_FLAG_MASTER_SB_ONLY as c_int;
+            }
+            fs.configure_journal();
             fs.mark_mounted();
         }
         Ok(fs)
     }
 
+    /// Replay a journal left behind by an unclean shutdown.
+    ///
+    /// `ext2fs_run_ext3_journal` rewrites the filesystem and reopens it, so
+    /// the handle, the cached superblock and the bitmaps all have to be
+    /// refreshed afterwards.
+    fn replay_journal(&mut self) -> Result<()> {
+        let mut raw = self.raw;
+        // SAFETY: `raw` is an open RW filesystem built on our io_manager.
+        let ec = unsafe { ext2fs_run_ext3_journal(&mut raw) };
+        self.raw = raw;
+        if ec != 0 {
+            return Err(Error::Unsupported(format!(
+                "journal recovery failed (error {ec}); run e2fsck on the filesystem"
+            )));
+        }
+        unsafe { iomanager::set_block_size(self.raw, self.blocksize) };
+        self.superblock = read_superblock_from(self.raw, self.blocksize)?;
+        Ok(())
+    }
+
+    /// Set up journal writing, if the filesystem has a journal.
+    ///
+    /// A failure here is not fatal: the driver still flushes all metadata at
+    /// commit points, only crash recovery then needs `e2fsck`.
+    fn configure_journal(&mut self) {
+        let ino = unsafe {
+            let sb = (*self.raw).super_;
+            if sb.is_null() {
+                return;
+            }
+            (*sb).s_journal_inum
+        };
+        if ino == 0 || !self.superblock.has_journal() {
+            return;
+        }
+        match self.load_journal(ino) {
+            Ok(journal) => {
+                tracing::debug!("journal enabled, next transaction {}", journal.sequence());
+                self.journaled = true;
+                unsafe { iomanager::set_journal(self.raw, journal) };
+            }
+            Err(e) => {
+                tracing::warn!("journaling disabled: {e}");
+            }
+        }
+    }
+
+    fn load_journal(&mut self, ino: u32) -> Result<Journal> {
+        let blocksize = self.blocksize as usize;
+        let mut jsb = vec![0u8; blocksize];
+        // The journal superblock is journal block zero and starts with the same
+        // magic as a transaction block header.
+        let first_block = self.journal_block(ino, 0)?;
+        unsafe { iomanager::read_raw(self.raw, first_block, &mut jsb) }.map_err(Error::Io)?;
+        let maxlen = u32::from_be_bytes([jsb[0x10], jsb[0x11], jsb[0x12], jsb[0x13]]) as u64;
+        if maxlen == 0 || maxlen > 16 << 20 {
+            return Err(Error::Invalid("journal size is not sane".into()));
+        }
+        // Enumerate the inode's blocks in one pass: calling `ext2fs_bmap2` per
+        // journal block would re-read the extent tree 65536 times and make
+        // mounting a large journal take a minute on a USB stick.
+        let mut map = vec![0u64; maxlen as usize];
+        let mut ctx = JournalMap {
+            map: &mut map,
+            ok: true,
+        };
+        let ec = unsafe {
+            sys::ext2fs_block_iterate3(
+                self.raw,
+                ino,
+                0,
+                ptr::null_mut(),
+                Some(collect_journal_block),
+                (&mut ctx as *mut JournalMap).cast(),
+            )
+        };
+        check(ec)?;
+        if !ctx.ok || map.contains(&0) {
+            return Err(Error::Invalid("journal blocks are not contiguous".into()));
+        }
+        Journal::new(self.blocksize, jsb, map).map_err(Error::Io)
+    }
+
+    fn journal_block(&mut self, ino: u32, block: u64) -> Result<u64> {
+        let mut phys: u64 = 0;
+        let ec = unsafe {
+            sys::ext2fs_bmap2(
+                self.raw,
+                ino,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                block,
+                ptr::null_mut(),
+                &mut phys,
+            )
+        };
+        check(ec)?;
+        if phys == 0 {
+            return Err(Error::Invalid("journal block is not mapped".into()));
+        }
+        Ok(phys)
+    }
+
     /// Mark the filesystem in use: clear `EXT2_VALID_FS`, bump the mount
-    /// count and write the superblock immediately.  If the process dies, the
-    /// next mount on any OS sees an unclean filesystem.
+    /// count, and (when journaling) leave the "needs recovery" bit set so a
+    /// crash or a Linux mount knows to replay the log.
     fn mark_mounted(&mut self) {
         let now = Timestamp::now();
         unsafe {
@@ -207,19 +364,128 @@ impl Fs {
                 return;
             }
             (*sb).s_state &= !EXT2_VALID_FS;
+            if self.journaled {
+                (*sb).s_feature_incompat |= INCOMPAT_RECOVER;
+            }
             (*sb).s_mnt_count = (*sb).s_mnt_count.saturating_add(1);
             (*sb).s_mtime = now.secs as u32;
             self.mark_super_dirty();
         }
-        if let Err(e) = check(unsafe { sys::ext2fs_flush(self.raw) }) {
+        // `ext2fs_flush` writes the superblock without the recovery bit (the
+        // kernel would only set it while the log is open), so put it back
+        // afterwards.
+        if let Err(e) = check(unsafe { sys::ext2fs_flush2(self.raw, 0) }) {
             tracing::warn!("failed to mark the filesystem dirty: {e}");
+        } else if self.journaled {
+            if let Err(e) = self.write_recover_flag(true) {
+                tracing::warn!("failed to set the journal recovery flag: {e}");
+            }
         }
         self.marked_dirty = true;
     }
 
-    /// Flush dirty metadata to the backing device.
+    /// Read-modify-write the primary superblock's "needs recovery" bit.
+    fn write_recover_flag(&mut self, set: bool) -> Result<()> {
+        let (block, offset) = superblock_location(self.blocksize);
+        let mut buf = vec![0u8; self.blocksize as usize];
+        unsafe { iomanager::read_raw(self.raw, block, &mut buf) }.map_err(Error::Io)?;
+        let at = offset + 0x60;
+        let mut bits = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+        if set {
+            bits |= INCOMPAT_RECOVER;
+        } else {
+            bits &= !INCOMPAT_RECOVER;
+        }
+        buf[at..at + 4].copy_from_slice(&bits.to_le_bytes());
+        // SAFETY: the superblock occupies a 1 KiB region inside `buf`.
+        unsafe {
+            check(sys::ext2fs_superblock_csum_set(
+                self.raw,
+                buf[offset..].as_mut_ptr().cast(),
+            ))?
+        };
+        unsafe { iomanager::write_raw(self.raw, block, &buf) }.map_err(Error::Io)?;
+        unsafe { iomanager::flush_device(self.raw) }.map_err(Error::Io)
+    }
+
+    /// Push everything libext2fs has cached into the pending transaction, then
+    /// journal and checkpoint it.
+    fn commit_pending(&mut self) -> Result<()> {
+        self.last_commit = Some(std::time::Instant::now());
+        commit_pending_raw(self.raw)
+    }
+
+    /// Enter a filesystem operation; nested operations share a transaction.
+    fn begin_op(&mut self) {
+        if !self.read_only {
+            unsafe { iomanager::begin(self.raw) };
+        }
+    }
+
+    /// Leave an operation, committing when the batch has grown large enough.
+    fn end_op(&mut self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        op_end(self.raw)
+    }
+
+    /// Run one filesystem operation inside a transaction.
+    fn op<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.begin_op();
+        let result = f(self);
+        let ended = self.end_op();
+        result.and_then(|value| {
+            ended?;
+            Ok(value)
+        })
+    }
+
+    /// Flush dirty metadata to the backing device (and commit the journal).
     pub fn flush(&mut self) -> Result<()> {
-        check(unsafe { sys::ext2fs_flush(self.raw) })
+        if self.read_only {
+            return Ok(());
+        }
+        // When nothing is buffered the previous commit already flushed, so
+        // closing a read-only or untouched handle stays cheap.
+        if !unsafe { iomanager::has_pending(self.raw) } {
+            return Ok(());
+        }
+        self.commit_pending()?;
+        unsafe { iomanager::flush_device(self.raw) }.map_err(Error::Io)
+    }
+
+    /// Flush when a handle is closed.
+    ///
+    /// Committing on every close costs one full device cache drain per file
+    /// (`fsync` measured at ~50 ms here, ~10 ms on the test stick), which
+    /// dominates a bulk copy: 200 tiny files took 13 s on an SSD image where
+    /// the data itself is a few hundred kilobytes.  Windows does not promise
+    /// that closing a handle makes it durable, so commits are coalesced within
+    /// [`CLOSE_COMMIT_INTERVAL`]; an explicit flush, unmount, or
+    /// [`COMMIT_THRESHOLD`] bytes of pending work still commit immediately.
+    pub fn flush_on_close(&mut self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        if !unsafe { iomanager::has_pending(self.raw) } {
+            return Ok(());
+        }
+        if self
+            .last_commit
+            .is_some_and(|at| at.elapsed() < CLOSE_COMMIT_INTERVAL)
+        {
+            return Ok(());
+        }
+        self.flush()
+    }
+
+    /// Test hook: make the next commit stop after its log entry is durable but
+    /// before the checkpoint, which is what a crash looks like.  Pair it with
+    /// `std::mem::forget` so `Drop` does not tidy up.
+    #[doc(hidden)]
+    pub fn set_crash_after_commit(&mut self, on: bool) {
+        unsafe { iomanager::set_crash_after_commit(self.raw, on) };
     }
 
     /// Equivalent of the `ext2fs_mark_super_dirty()` inline helper, which
@@ -232,6 +498,11 @@ impl Fs {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Whether metadata writes go through the journal.
+    pub fn journaling(&self) -> bool {
+        self.journaled
     }
 
     pub fn superblock(&self) -> &Superblock {
@@ -287,10 +558,12 @@ impl Fs {
     }
 
     pub fn write_inode(&mut self, ino: u32, inode: &mut Inode) -> Result<()> {
-        let ec = unsafe {
-            sys::ext2fs_write_inode_full(self.raw, ino, inode.as_ptr(), self.inode_size as c_int)
-        };
-        check(ec)
+        self.op(|fs| {
+            let ec = unsafe {
+                sys::ext2fs_write_inode_full(fs.raw, ino, inode.as_ptr(), fs.inode_size as c_int)
+            };
+            check(ec)
+        })
     }
 
     // ---- names -------------------------------------------------------------
@@ -382,7 +655,11 @@ impl Fs {
         let ec =
             unsafe { sys::ext2fs_file_open2(self.raw, ino, ptr::null_mut(), flags, &mut file) };
         check(ec)?;
-        Ok(Ext2File { file })
+        Ok(Ext2File {
+            file,
+            fs: self.raw,
+            writable: write,
+        })
     }
 
     // ---- creation and deletion --------------------------------------------
@@ -397,6 +674,17 @@ impl Fs {
         gid: u32,
     ) -> Result<u32> {
         self.require_rw()?;
+        self.op(|fs| fs.create_file_inner(parent, name, mode, uid, gid))
+    }
+
+    fn create_file_inner(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<u32> {
         if self.lookup(parent, name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -448,6 +736,10 @@ impl Fs {
     /// bitmap accounting).
     pub fn mkdir(&mut self, parent: u32, name: &[u8], mode: u32) -> Result<u32> {
         self.require_rw()?;
+        self.op(|fs| fs.mkdir_inner(parent, name, mode))
+    }
+
+    fn mkdir_inner(&mut self, parent: u32, name: &[u8], mode: u32) -> Result<u32> {
         if self.lookup(parent, name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -467,6 +759,10 @@ impl Fs {
     /// Create a symlink.
     pub fn symlink(&mut self, parent: u32, name: &[u8], target: &[u8]) -> Result<u32> {
         self.require_rw()?;
+        self.op(|fs| fs.symlink_inner(parent, name, target))
+    }
+
+    fn symlink_inner(&mut self, parent: u32, name: &[u8], target: &[u8]) -> Result<u32> {
         if self.lookup(parent, name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -482,6 +778,10 @@ impl Fs {
     /// and its blocks.
     pub fn unlink(&mut self, parent: u32, name: &[u8], ino: u32) -> Result<()> {
         self.require_rw()?;
+        self.op(|fs| fs.unlink_inner(parent, name, ino))
+    }
+
+    fn unlink_inner(&mut self, parent: u32, name: &[u8], ino: u32) -> Result<()> {
         let inode = self.read_inode(ino)?;
         let is_dir = inode.is_dir();
         if is_dir {
@@ -565,6 +865,17 @@ impl Fs {
         replace: bool,
     ) -> Result<()> {
         self.require_rw()?;
+        self.op(|fs| fs.rename_inner(old_parent, old_name, new_parent, new_name, replace))
+    }
+
+    fn rename_inner(
+        &mut self,
+        old_parent: u32,
+        old_name: &[u8],
+        new_parent: u32,
+        new_name: &[u8],
+        replace: bool,
+    ) -> Result<()> {
         let ino = self.lookup(old_parent, old_name)?.ok_or(Error::NotFound)?;
         let inode = self.read_inode(ino)?;
         let is_dir = inode.is_dir();
@@ -715,9 +1026,10 @@ impl Fs {
     /// Resize a file, freeing or allocating blocks as needed.
     pub fn truncate(&mut self, ino: u32, size: u64) -> Result<()> {
         self.require_rw()?;
-        let mut file = self.open_file(ino, true)?;
-        file.set_size(size)?;
-        Ok(())
+        self.op(|fs| {
+            let mut file = fs.open_file(ino, true)?;
+            file.set_size(size)
+        })
     }
 
     /// Update mode/uid/gid/timestamps in one read-modify-write.
@@ -733,6 +1045,20 @@ impl Fs {
         ctime: Option<Timestamp>,
     ) -> Result<()> {
         self.require_rw()?;
+        self.op(|fs| fs.set_attributes_inner(ino, mode, uid, gid, atime, mtime, ctime))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_attributes_inner(
+        &mut self,
+        ino: u32,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        atime: Option<Timestamp>,
+        mtime: Option<Timestamp>,
+        ctime: Option<Timestamp>,
+    ) -> Result<()> {
         let mut inode = self.read_inode(ino)?;
         if let Some(mode) = mode {
             let kind = inode.mode() & sys::LINUX_S_IFMT;
@@ -768,18 +1094,35 @@ impl Fs {
 impl Drop for Fs {
     fn drop(&mut self) {
         if self.raw.is_null() {
+            // `ext2fs_run_ext3_journal` nulls the handle when reopening fails.
+            iomanager::unregister(self.id);
             return;
         }
         if !self.read_only && self.marked_dirty {
+            if let Err(e) = self.commit_pending() {
+                tracing::warn!("failed to commit before unmounting: {e}");
+            }
             unsafe {
+                if let Err(e) = iomanager::empty_journal(self.raw) {
+                    tracing::warn!("failed to empty the journal: {e}");
+                }
                 let sb = (*self.raw).super_;
                 if !sb.is_null() {
                     (*sb).s_state |= EXT2_VALID_FS;
+                    (*sb).s_feature_incompat &= !INCOMPAT_RECOVER;
                     (*sb).s_wtime = Timestamp::now().secs as u32;
                 }
                 self.mark_super_dirty();
-                if let Err(e) = check(sys::ext2fs_flush(self.raw)) {
+                // Write the clean superblock straight to the device: the log
+                // has already been emptied, so this must not go through it.
+                if let Err(e) = check(sys::ext2fs_flush2(
+                    self.raw,
+                    sys::EXT2_FLAG_FLUSH_NO_SYNC as c_int,
+                )) {
                     tracing::warn!("failed to mark the filesystem clean: {e}");
+                }
+                if let Err(e) = iomanager::flush_device(self.raw) {
+                    tracing::warn!("failed to flush the device: {e}");
                 }
             }
         }
@@ -787,12 +1130,16 @@ impl Drop for Fs {
             sys::ext2fs_close2(self.raw, 0);
         }
         self.raw = ptr::null_mut();
+        // The backend was parked in the registry by `io_close`; drop it.
+        iomanager::unregister(self.id);
     }
 }
 
 /// An open file handle.  libext2fs keeps the file position inside it.
 pub struct Ext2File {
     file: sys::ext2_file_t,
+    fs: sys::ext2_filsys,
+    writable: bool,
 }
 
 impl Ext2File {
@@ -820,6 +1167,46 @@ impl Ext2File {
     }
 
     pub fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<usize> {
+        self.begin();
+        // With extents (the only layout ext4 writes) `ext2fs_file_write` only
+        // touches the file's own data blocks: new extents and the inode are
+        // staged in memory and written by `ext2fs_file_flush` below.  Those
+        // data blocks can go straight to the device instead of through the
+        // journal, which halves the bytes a large write moves.  Legacy
+        // block-mapped inodes also write indirect blocks here, so keep them on
+        // the fully journalled path.
+        let direct = self.uses_extents();
+        if direct {
+            unsafe { iomanager::begin_data(self.fs) };
+        }
+        let result = self.write_at_inner(offset, buf);
+        if direct {
+            unsafe { iomanager::end_data(self.fs) };
+        }
+        // Realise the trailing partial block and the inode update while the
+        // transaction is still open.
+        let flushed = check(unsafe { sys::ext2fs_file_flush(self.file) });
+        let ended = self.end();
+        result.and_then(|n| {
+            flushed?;
+            ended?;
+            Ok(n)
+        })
+    }
+
+    /// Does this inode use the extent tree layout?
+    fn uses_extents(&self) -> bool {
+        if self.file.is_null() || self.fs.is_null() {
+            return false;
+        }
+        let inode = unsafe { sys::ext2fs_file_get_inode(self.file) };
+        if inode.is_null() {
+            return false;
+        }
+        unsafe { (*inode).i_flags & sys::EXT4_EXTENTS_FL != 0 }
+    }
+
+    fn write_at_inner(&mut self, offset: u64, buf: &[u8]) -> Result<usize> {
         let mut pos: u64 = 0;
         check(unsafe { sys::ext2fs_file_llseek(self.file, offset, 0, &mut pos) })?;
         let mut done = 0usize;
@@ -846,22 +1233,128 @@ impl Ext2File {
     }
 
     pub fn set_size(&mut self, size: u64) -> Result<()> {
-        check(unsafe { sys::ext2fs_file_set_size2(self.file, size as i64) })
+        self.begin();
+        let result = check(unsafe { sys::ext2fs_file_set_size2(self.file, size as i64) });
+        let ended = self.end();
+        result.and(ended)
+    }
+
+    fn begin(&self) {
+        if self.writable && !self.fs.is_null() {
+            unsafe { iomanager::begin(self.fs) };
+        }
+    }
+
+    fn end(&self) -> Result<()> {
+        if self.writable {
+            op_end(self.fs)
+        } else {
+            Ok(())
+        }
     }
 }
 
 impl Drop for Ext2File {
     fn drop(&mut self) {
         if !self.file.is_null() {
-            unsafe {
-                sys::ext2fs_file_close(self.file);
-            }
+            self.begin();
+            let ec = unsafe { sys::ext2fs_file_close(self.file) };
             self.file = ptr::null_mut();
+            if let Err(e) = self.end() {
+                tracing::warn!("failed to commit a closed file: {e}");
+            }
+            if ec != 0 {
+                tracing::warn!("closing a file handle failed: {ec}");
+            }
         }
     }
 }
 
+/// Finish an operation started with [`iomanager::begin`].
+fn op_end(fs: sys::ext2_filsys) -> Result<()> {
+    unsafe {
+        if iomanager::end(fs) && iomanager::pending_bytes(fs) >= COMMIT_THRESHOLD {
+            return commit_pending_raw(fs);
+        }
+    }
+    Ok(())
+}
+
+/// Flush libext2fs' caches into the transaction and commit it.
+fn commit_pending_raw(fs: sys::ext2_filsys) -> Result<()> {
+    unsafe {
+        if fs.is_null() {
+            return Ok(());
+        }
+        if !iomanager::has_pending(fs) {
+            // Drop any empty transaction.  Otherwise later direct writes (the
+            // clean superblock on unmount, for instance) would be buffered in
+            // a transaction that nobody commits.
+            return iomanager::commit(fs).map_err(Error::Io);
+        }
+        // Make sure the superblock is part of the transaction: it carries the
+        // recovery bit, which has to survive a crash mid-checkpoint.
+        (*fs).flags |= (sys::EXT2_FLAG_DIRTY | sys::EXT2_FLAG_CHANGED) as c_int;
+        check(sys::ext2fs_flush2(
+            fs,
+            sys::EXT2_FLAG_FLUSH_NO_SYNC as c_int,
+        ))?;
+        if iomanager::journal_sequence(fs).is_some() {
+            iomanager::force_recover_bit(fs);
+        }
+        iomanager::commit(fs).map_err(Error::Io)
+    }
+}
+
 // ---- helpers ---------------------------------------------------------------
+
+/// Collect the journal inode's data blocks into logical order.
+struct JournalMap<'a> {
+    map: &'a mut [u64],
+    ok: bool,
+}
+
+unsafe extern "C" fn collect_journal_block(
+    _fs: sys::ext2_filsys,
+    blocknr: *mut u64,
+    blockcnt: i64,
+    _ref_blk: u64,
+    _ref_offset: c_int,
+    priv_data: *mut c_void,
+) -> c_int {
+    if blocknr.is_null() || priv_data.is_null() {
+        return 0;
+    }
+    let ctx = &mut *(priv_data as *mut JournalMap);
+    // Negative counts are indirect/extent metadata blocks, which are part of
+    // the inode's mapping rather than the journal itself.
+    if blockcnt >= 0 {
+        match ctx.map.get_mut(blockcnt as usize) {
+            Some(slot) => *slot = *blocknr,
+            None => ctx.ok = false,
+        }
+    }
+    0
+}
+
+/// Block and offset of the primary superblock.
+fn superblock_location(blocksize: u32) -> (u64, usize) {
+    if blocksize == 1024 {
+        (1, 0)
+    } else {
+        (0, superblock::SUPERBLOCK_OFFSET as usize)
+    }
+}
+
+/// Read the primary superblock through libext2fs' channel.
+fn read_superblock_from(raw: sys::ext2_filsys, blocksize: u32) -> Result<Superblock> {
+    let (block, offset) = superblock_location(blocksize);
+    let mut buf = vec![0u8; blocksize as usize];
+    unsafe { iomanager::read_raw(raw, block, &mut buf) }.map_err(Error::Io)?;
+    let mut sb = [0u8; superblock::SUPERBLOCK_SIZE];
+    sb.copy_from_slice(&buf[offset..offset + superblock::SUPERBLOCK_SIZE]);
+    Superblock::parse(&sb)
+}
 
 struct ProbeBackend(Box<dyn Backend>);
 

@@ -335,18 +335,25 @@ impl FileSystemContext for Driver {
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
         const FSP_CLEANUP_DELETE: u32 = 0x01;
-        if flags & FSP_CLEANUP_DELETE == 0 && !context.delete.load(Ordering::SeqCst) {
-            return;
+        let delete = flags & FSP_CLEANUP_DELETE != 0 || context.delete.load(Ordering::SeqCst);
+        if delete && !context.deleted.swap(true, Ordering::SeqCst) {
+            let mut fs = FsGuard::new(self.fs.lock().unwrap());
+            if let Err(e) = fs.unlink(context.parent, &context.name, context.ino) {
+                tracing::warn!(
+                    "cleanup: unlink {:?} failed: {e}",
+                    String::from_utf8_lossy(&context.name)
+                );
+            }
         }
-        if context.deleted.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
-        if let Err(e) = fs.unlink(context.parent, &context.name, context.ino) {
-            tracing::warn!(
-                "cleanup: unlink {:?} failed: {e}",
-                String::from_utf8_lossy(&context.name)
-            );
+        // Commit whatever this handle wrote.  Windows does not send a flush on
+        // `close`, and the journal batches writes, so without this a crash (or
+        // unplugging the stick) would silently lose recently closed files.
+        // `flush_on_close` coalesces commits during a bulk copy.
+        if !self.read_only {
+            let mut fs = FsGuard::new(self.fs.lock().unwrap());
+            if let Err(e) = fs.flush_on_close() {
+                tracing::warn!("cleanup: flush failed: {e}");
+            }
         }
     }
 

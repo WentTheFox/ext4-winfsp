@@ -23,6 +23,26 @@ const SOURCE_PATCHES: &[(&str, &str)] = &[
         "#define EXT2_QSORT_TYPE int __cdecl",
         "#define EXT2_QSORT_TYPE int",
     ),
+    // debugfs/journal.c and e2fsck/jfs_user.h include libblkid for the
+    // external-journal case, which this build cannot use (no libblkid); the
+    // branch itself is patched out below.
+    ("#include \"blkid/blkid.h\"", "/* blkid.h not needed */"),
+    ("#include \"blkid.h\"", "/* blkid.h not needed */"),
+    // kernel-jbd.h gates its debug macro on __STDC__, which MSVC does not
+    // define, and then uses the GNU `printk(f, ## a)` extension.  Neither is
+    // needed: journal debugging is off (journal_enable_debug is -1).
+    ("#ifdef __STDC__", "#if 1"),
+    ("printk (f, ## a);", "printk (f);"),
+    // MSVC spells the alignment operator __alignof, without the trailing
+    // underscores.
+    ("__alignof__(struct __struct)", "__alignof(struct __struct)"),
+    // debugfs/journal.c can load a journal from a separate device, which needs
+    // libblkid.  This build only ever sees an in-inode journal, so drop that
+    // branch (the file still compiles, `ext_journal` just stays zero).
+    (
+        "	} else {\n		ext_journal = 1;\n		if (!fs->journal_name) {\n			char uuid[37];\n			blkid_cache blkid;\n\n			blkid_get_cache(&blkid, NULL);\n			uuid_unparse(sb->s_journal_uuid, uuid);\n			fs->journal_name = blkid_get_devname(blkid,\n							      \"UUID\", uuid);\n			if (!fs->journal_name)\n				fs->journal_name = blkid_devno_to_devname(sb->s_journal_dev);\n			blkid_put_cache(blkid);\n		}\n		journal_name = fs->journal_name;\n\n		if (!journal_name) {\n			retval = EXT2_ET_LOAD_EXT_JOURNAL;\n			goto errout;\n		}\n\n		jfs_debug(1, \"Using journal file %s\\n\", journal_name);\n		io_ptr = unix_io_manager;\n	}\n",
+        "	} else {\n		/* External journals are not supported by this build. */\n		retval = EXT2_ET_LOAD_EXT_JOURNAL;\n		goto errout;\n	}\n",
+    ),
 ];
 
 /// C sources from lib/ext2fs that make up the part of the library the driver
@@ -124,6 +144,15 @@ const ET_SOURCES: &[&str] = &[
     "vfprintf.c",
 ];
 
+/// Sources that live outside lib/ext2fs but are needed for journal replay.
+/// e2fsprogs builds these into fuse2fs (see misc/Makefile.in) and debugfs, so
+/// they only ever consumed the public libext2fs API.
+const JOURNAL_SOURCES: &[(&str, &str)] = &[
+    ("debugfs", "journal.c"),
+    ("e2fsck", "recovery.c"),
+    ("e2fsck", "revoke.c"),
+];
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let crate_dir = manifest_dir.clone();
@@ -150,6 +179,16 @@ fn main() {
     fs::create_dir_all(&patched).unwrap();
     fs::create_dir_all(&headers).unwrap();
     stage_headers(&vendor, &headers);
+    // These two headers are included with `"..."` from the copied .c files, so
+    // putting patched copies next to them shadows the vendor versions.
+    for (dir, name) in [("e2fsck", "jfs_user.h"), ("debugfs", "journal.h")] {
+        let src = vendor.join(dir).join(name);
+        let mut data = fs::read(&src).unwrap();
+        for (from, to) in SOURCE_PATCHES {
+            data = replace_bytes(&data, from.as_bytes(), to.as_bytes());
+        }
+        fs::write(patched.join(name), data).unwrap();
+    }
 
     let mut build = cc::Build::new();
     build
@@ -201,6 +240,45 @@ fn main() {
     build.file(manifest_dir.join("shim").join("shim.c"));
 
     build.compile("ext2fs");
+
+    // Journal replay.  e2fsprogs compiles these three files with -DDEBUGFS
+    // (debugfs/Makefile.in), which selects the userspace jfs_users.h shims;
+    // keeping them in their own archive keeps that define away from the main
+    // library.
+    let mut journal = cc::Build::new();
+    journal
+        .include(&patched)
+        .include(manifest_dir.join("generated"))
+        .include(manifest_dir.join("generated").join("ext2fs"))
+        .include(&headers)
+        .include(headers.join("ext2fs"))
+        .include(headers.join("et"))
+        .include(manifest_dir.join("include"))
+        .include(manifest_dir.join("shim"))
+        .include(vendor.join("lib"))
+        .include(vendor.join("lib").join("ext2fs"))
+        .include(vendor.join("lib").join("et"))
+        .include(vendor.join("e2fsck"))
+        .include(vendor.join("debugfs"))
+        .include(&vendor)
+        .define("HAVE_CONFIG_H", None)
+        .define("DEBUGFS", None)
+        .define("_CRT_SECURE_NO_WARNINGS", None)
+        .define("_CRT_NONSTDC_NO_DEPRECATE", None)
+        .define("_FILE_OFFSET_BITS", "64")
+        .warnings(false)
+        .extra_warnings(false)
+        .flag_if_supported("/std:c17")
+        .flag(format!(
+            "/FI{}",
+            crate_dir.join("include").join("config.h").display()
+        ))
+        .flag_if_supported("/wd4996");
+    for (dir, src) in JOURNAL_SOURCES {
+        let file = patch_source(&vendor.join(dir).join(src), &patched);
+        journal.file(file);
+    }
+    journal.compile("ext2fs_journal");
 
     println!("cargo:include={}", vendor.join("lib").display());
 }

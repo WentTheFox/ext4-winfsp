@@ -32,6 +32,7 @@ image no-64bit       64M -t ext4 -O ^64bit
 image ext3           64M -t ext3
 image ext2           32M -t ext2
 image block-1k       64M -t ext4 -b 1024
+image block-4k       64M -t ext4 -b 4096
 image inline-data    64M -t ext4 -O inline_data
 image casefold       64M -t ext4 -O casefold
 image bigalloc       128M -t ext4 -O bigalloc -C 16384

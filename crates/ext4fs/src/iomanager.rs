@@ -9,22 +9,33 @@
 //!   way before the real block size is known);
 //! * a short transfer is an error, not a partial success.
 //!
+//! The channel also carries the write-back state: when a journal is
+//! configured, writes are collected in a transaction and handed to
+//! [`crate::journal::Journal`] on commit instead of going straight to the
+//! device.  Reads see the pending blocks, so libext2fs never observes stale
+//! metadata.
+//!
 //! libext2fs is not thread-safe, so the channel and its backend are only
 //! touched while the caller holds the single `Fs` mutex.
 
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
+use std::io;
 use std::sync::{Mutex, OnceLock};
 
 use ext2fs_sys as sys;
 
 use crate::error::Errcode;
-use crate::io::Backend;
+use crate::io::{Backend, BlockWriter};
+use crate::journal::Journal;
 
 /// The `name` we pass to `ext2fs_open2` encodes the registry slot holding the
 /// backend for this mount.  libext2fs copies the string into `fs->device_name`,
 /// which keeps error messages meaningful.
 const PREFIX: &str = "ext4win:";
+
+/// Incompat feature bit marking a log that may still need replay.
+const FS_FEATURE_RECOVER: u32 = 0x4;
 
 struct Registry {
     next_id: u64,
@@ -59,9 +70,448 @@ pub fn unregister(id: u64) -> Option<Box<dyn Backend>> {
     registry().lock().unwrap().backends.remove(&id)
 }
 
+/// Blocks written during the current operation but not yet on disk.
+#[derive(Default)]
+struct Transaction {
+    blocks: BTreeMap<u64, Vec<u8>>,
+    /// Blocks that hold file data rather than metadata.  They are written
+    /// straight to their final location instead of being journalled first,
+    /// exactly like ext4's default `data=ordered` mode: the data is flushed
+    /// before the metadata transaction that references it commits, so a crash
+    /// can lose a write but never expose a half-updated extent tree.
+    data: std::collections::BTreeSet<u64>,
+}
+
+impl Transaction {
+    fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    /// Merge `buf` into the pending copy of the blocks it covers.
+    ///
+    /// `is_data` decides, per block, whether the contents can bypass the
+    /// journal; the callback also gets a veto for blocks that belong to the
+    /// filesystem's metadata.
+    fn write(
+        &mut self,
+        backend: &mut dyn Backend,
+        block_size: u32,
+        offset: u64,
+        buf: &[u8],
+        is_data: impl Fn(u64) -> bool,
+    ) -> io::Result<()> {
+        let bs = block_size as u64;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let abs = offset + done as u64;
+            let block = abs / bs;
+            let start = (abs % bs) as usize;
+            let n = (bs as usize - start).min(buf.len() - done);
+            if start == 0 && n == bs as usize {
+                self.blocks.insert(block, buf[done..done + n].to_vec());
+            } else {
+                let mut current = match self.blocks.get(&block) {
+                    Some(data) => data.clone(),
+                    None => {
+                        let mut data = vec![0u8; bs as usize];
+                        backend.read_exact_at(block * bs, &mut data)?;
+                        data
+                    }
+                };
+                current[start..start + n].copy_from_slice(&buf[done..done + n]);
+                self.blocks.insert(block, current);
+            }
+            // A block that was data and is later rewritten as metadata in the
+            // same transaction has to be journalled.
+            if is_data(block) {
+                self.data.insert(block);
+            } else {
+                self.data.remove(&block);
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn overlaps(&self, offset: u64, len: usize, block_size: u32) -> bool {
+        if self.blocks.is_empty() || len == 0 {
+            return false;
+        }
+        let bs = block_size as u64;
+        let first = offset / bs;
+        let last = (offset + len as u64 - 1) / bs;
+        self.blocks.range(first..=last).next().is_some()
+    }
+}
+
+/// Sequential read-ahead window.
+///
+/// libext2fs reads one block per `read_blk` call, and a single 4 KiB device
+/// read costs about a millisecond on the target stick, which caps sequential
+/// reads at a few MB/s.  When reads arrive in order the window doubles (up to
+/// [`ReadCache::MAX_BLOCKS`]) so a 2 MiB device read serves a whole run of
+/// blocks; a random access drops back to the blocks actually requested.
+#[derive(Default)]
+struct ReadCache {
+    /// First block held in `buf`.
+    start: u64,
+    /// Number of valid blocks in `buf`; zero means the window is empty.
+    blocks: u64,
+    buf: Vec<u8>,
+}
+
+impl ReadCache {
+    /// Bytes of read-ahead to keep.  A bigger window means fewer device
+    /// turnarounds while reading a large file, and it also survives longer
+    /// when a file copy interleaves reads with writes.
+    const MAX_BYTES: u64 = 8 << 20;
+    const MIN_PREFETCH: u64 = 32;
+
+    fn clear(&mut self) {
+        self.blocks = 0;
+    }
+}
+
+/// Where the filesystem's own metadata lives, so a write issued while file
+/// contents are being written can still be recognised as metadata and go
+/// through the journal.
+///
+/// This matters because `ext2fs_file_write` is not purely a data-block writer:
+/// growing a file makes it call `ext2fs_file_set_size2` and
+/// `ext2fs_extent_set_bmap`, and both write the inode (and extent tree blocks)
+/// immediately.  Those blocks must not skip the journal.
+#[derive(Default)]
+struct MetadataMap {
+    first_data_block: u64,
+    blocks_per_group: u64,
+    blocks_count: u64,
+    /// Superblock plus group descriptor table, i.e. everything below this
+    /// block is metadata.
+    gdt_end: u64,
+    /// Blocks per bitmap (they are usually one block each).
+    bitmap_blocks: u64,
+    /// Blocks per inode table.
+    itable_blocks: u64,
+    /// Per group: (block bitmap, inode bitmap, inode table) locations.
+    groups: Vec<(u64, u64, u64)>,
+}
+
+impl MetadataMap {
+    /// Build the map from an open filesystem.  Returns `None` for layouts this
+    /// simple model does not describe (`meta_bg`), in which case the caller
+    /// must journal everything.
+    unsafe fn new(fs: sys::ext2_filsys) -> Option<Self> {
+        if fs.is_null() || (*fs).super_.is_null() {
+            return None;
+        }
+        const INCOMPAT_META_BG: u32 = 0x10;
+        let sb = (*fs).super_;
+        if (*sb).s_feature_incompat & INCOMPAT_META_BG != 0 {
+            return None;
+        }
+        let bs = (*fs).blocksize as u64;
+        let first_data_block = (*sb).s_first_data_block as u64;
+        let blocks_per_group = (*sb).s_blocks_per_group as u64;
+        let inodes_per_group = (*sb).s_inodes_per_group as u64;
+        let inode_size = (*sb).s_inode_size as u64;
+        let blocks_count = sys::ext2fs_blocks_count(sb);
+        if bs == 0 || blocks_per_group == 0 || inodes_per_group == 0 || inode_size == 0 {
+            return None;
+        }
+        let groups = blocks_count
+            .saturating_sub(first_data_block)
+            .div_ceil(blocks_per_group) as u32;
+        let desc_size = {
+            let size = (*sb).s_desc_size as u64;
+            if size == 0 {
+                32
+            } else {
+                size
+            }
+        };
+        let desc_blocks = (groups as u64 * desc_size).div_ceil(bs);
+        let mut map = MetadataMap {
+            first_data_block,
+            blocks_per_group,
+            blocks_count,
+            // For a 1 KiB block size the superblock occupies block 1 and the
+            // descriptors start at block 2; otherwise both live in block 1.
+            gdt_end: first_data_block + 1 + desc_blocks,
+            bitmap_blocks: (blocks_per_group / 8).div_ceil(bs).max(1),
+            itable_blocks: (inodes_per_group * inode_size).div_ceil(bs),
+            groups: Vec::with_capacity(groups as usize),
+        };
+        for group in 0..groups {
+            map.groups.push((
+                sys::ext2fs_block_bitmap_loc(fs, group),
+                sys::ext2fs_inode_bitmap_loc(fs, group),
+                sys::ext2fs_inode_table_loc(fs, group),
+            ));
+        }
+        Some(map)
+    }
+
+    fn contains(&self, block: u64) -> bool {
+        if block < self.gdt_end || block >= self.blocks_count {
+            return true;
+        }
+        let group = (block - self.first_data_block) / self.blocks_per_group;
+        let Some(&(bitmap, inode_bitmap, inode_table)) = self.groups.get(group as usize) else {
+            return true;
+        };
+        let in_range = |start: u64, len: u64| start != 0 && block >= start && block < start + len;
+        in_range(bitmap, self.bitmap_blocks)
+            || in_range(inode_bitmap, self.bitmap_blocks)
+            || in_range(inode_table, self.itable_blocks)
+    }
+}
+
 struct ChannelState {
+    id: u64,
     backend: Box<dyn Backend>,
     name: CString,
+    /// Filesystem block size, used to slice byte ranges into blocks.  Zero
+    /// until libext2fs has told us (or until `set_journal` runs).
+    block_size: u32,
+    journal: Option<Journal>,
+    transaction: Option<Transaction>,
+    /// Nesting depth of operations; a transaction is committed at zero.
+    depth: u32,
+    /// Greater than zero while the caller is writing file contents rather than
+    /// filesystem metadata; those blocks skip the journal.
+    data_depth: u32,
+    /// Locations of fs metadata blocks, or `None` when the data fast path must
+    /// not be used.
+    metadata: Option<std::sync::Arc<MetadataMap>>,
+    read_cache: ReadCache,
+    /// Last content we know to be on disk for a block, so `finish_transaction`
+    /// can tell whether libext2fs really changed a block without re-reading
+    /// it.  libext2fs rewrites every initialised bitmap on each flush, and a
+    /// device read costs milliseconds, so without this one small file write
+    /// spends most of its time comparing bitmaps.
+    shadow: std::collections::HashMap<u64, Vec<u8>>,
+    /// Test hook: stop after the commit record and skip the checkpoint, so a
+    /// test can check that replay recovers the transaction.
+    crash_after_commit: bool,
+}
+
+impl ChannelState {
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let bs = self.block_size;
+        let pending = match &self.transaction {
+            Some(tx) if bs != 0 => tx.overlaps(offset, buf.len(), bs),
+            _ => false,
+        };
+        if !pending {
+            if bs != 0 {
+                return self.read_prefetched(offset, buf);
+            }
+            return self.backend.read_exact_at(offset, buf);
+        }
+        let bs = bs as u64;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let abs = offset + done as u64;
+            let block = abs / bs;
+            let start = (abs % bs) as usize;
+            let n = (bs as usize - start).min(buf.len() - done);
+            if let Some(data) = self
+                .transaction
+                .as_ref()
+                .and_then(|tx| tx.blocks.get(&block))
+            {
+                buf[done..done + n].copy_from_slice(&data[start..start + n]);
+            } else {
+                let mut data = vec![0u8; bs as usize];
+                self.backend.read_exact_at(block * bs, &mut data)?;
+                buf[done..done + n].copy_from_slice(&data[start..start + n]);
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Read through the read-ahead window, refilling it on a miss.
+    fn read_prefetched(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let bs = self.block_size as u64;
+        let first = offset / bs;
+        let last = (offset + buf.len() as u64).div_ceil(bs);
+        let window_end = self.read_cache.start + self.read_cache.blocks;
+        if self.read_cache.blocks > 0 && first >= self.read_cache.start && last <= window_end {
+            let base = (first - self.read_cache.start) as usize * bs as usize;
+            let skip = (offset % bs) as usize;
+            buf.copy_from_slice(&self.read_cache.buf[base + skip..base + skip + buf.len()]);
+            return Ok(());
+        }
+
+        // Size the new window: keep doubling while the caller walks forward,
+        // otherwise fetch just what was asked for.
+        let wanted = last - first;
+        let sequential = self.read_cache.blocks > 0 && first == window_end;
+        let max_blocks = (ReadCache::MAX_BYTES / bs).max(1);
+        let blocks = if sequential {
+            (self.read_cache.blocks * 2)
+                .max(ReadCache::MIN_PREFETCH)
+                .min(max_blocks)
+        } else {
+            wanted
+        };
+        let blocks = blocks.max(wanted).max(1);
+        // Never read past the end of the device.
+        let device_blocks = self.backend.size() / bs;
+        let blocks = blocks.min(device_blocks.saturating_sub(first)).max(1);
+        if blocks < wanted {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "read crosses the end of the device",
+            ));
+        }
+
+        let len = (blocks * bs) as usize;
+        self.read_cache.blocks = 0;
+        self.read_cache.buf.resize(len, 0);
+        let mut window = std::mem::take(&mut self.read_cache.buf);
+        let result = self.backend.read_exact_at(first * bs, &mut window);
+        self.read_cache.buf = window;
+        result?;
+        // Only publish the window once the read actually succeeded.
+        self.read_cache.start = first;
+        self.read_cache.blocks = blocks;
+
+        let base = 0; // the window starts at `first`
+        let skip = (offset % bs) as usize;
+        buf.copy_from_slice(&self.read_cache.buf[base + skip..base + skip + buf.len()]);
+        Ok(())
+    }
+
+    /// Drop the prefetched window if it covers part of `offset..offset+len`.
+    fn invalidate_read_cache(&mut self, offset: u64, len: u64) {
+        if self.read_cache.blocks == 0 || len == 0 {
+            return;
+        }
+        let bs = self.block_size as u64;
+        if bs == 0 {
+            self.read_cache.clear();
+            return;
+        }
+        let first = offset / bs;
+        let last = (offset + len).div_ceil(bs);
+        let start = self.read_cache.start;
+        let end = start + self.read_cache.blocks;
+        if first < end && last > start {
+            self.read_cache.clear();
+        }
+    }
+
+    fn write(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        // Only a write that lands inside the prefetched window can make it
+        // stale; dropping the whole window on every write would defeat
+        // read-ahead whenever reads and writes interleave (a file copy).
+        self.invalidate_read_cache(offset, buf.len() as u64);
+        let is_data = self.data_depth > 0;
+        match (&mut self.transaction, self.block_size) {
+            (Some(tx), bs) if bs != 0 => {
+                let metadata = self.metadata.clone();
+                tx.write(&mut *self.backend, bs, offset, buf, move |block| {
+                    is_data && !metadata.as_ref().is_some_and(|map| map.contains(block))
+                })
+            }
+            _ => self.backend.write_all_at(offset, buf),
+        }
+    }
+
+    /// Remember the content a block now has on disk.
+    fn remember(&mut self, block: u64, data: &[u8]) {
+        const MAX_BLOCKS: usize = 8192;
+        if self.shadow.len() >= MAX_BLOCKS && !self.shadow.contains_key(&block) {
+            // The working set of metadata blocks is small; a plain reset keeps
+            // this bounded without an eviction policy.
+            self.shadow.clear();
+        }
+        self.shadow.insert(block, data.to_vec());
+    }
+
+    /// Write everything pending: the data blocks straight to their final
+    /// location, then the metadata through the journal.
+    ///
+    /// Blocks whose contents did not actually change are dropped before
+    /// committing.  libext2fs rewrites every initialized bitmap and the group
+    /// descriptors on each flush; on a USB stick that turns one small write
+    /// into dozens of scattered 4 KiB writes, which can each cost seconds.
+    fn finish_transaction(&mut self) -> io::Result<()> {
+        let Some(tx) = self.transaction.take() else {
+            return Ok(());
+        };
+        if tx.is_empty() {
+            return Ok(());
+        }
+        // Whatever this transaction wrote is about to change on disk, so no
+        // prefetched block may be served from the old contents afterwards.
+        self.read_cache.clear();
+        let bs = self.block_size as u64;
+        let mut direct: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut changed: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut on_disk = Vec::new();
+        for (block, data) in tx.blocks {
+            if tx.data.contains(&block) {
+                direct.push((block, data));
+                continue;
+            }
+            match self.shadow.get(&block) {
+                Some(cached) => {
+                    if cached != &data {
+                        changed.push((block, data));
+                    }
+                }
+                None => {
+                    on_disk.resize(self.block_size as usize, 0);
+                    let same = self.backend.read_exact_at(block * bs, &mut on_disk).is_ok()
+                        && on_disk == data;
+                    if same {
+                        // Remember it so the next flush compares in memory.
+                        self.remember(block, &on_disk);
+                    } else {
+                        changed.push((block, data));
+                    }
+                }
+            }
+        }
+        if !direct.is_empty() {
+            {
+                let mut writer = BlockWriter::new(&mut *self.backend, self.block_size);
+                for (block, data) in &direct {
+                    writer.push(*block, data)?;
+                }
+                writer.flush()?;
+            }
+            // The journal's pre-commit flush is what makes the data durable,
+            // so do not flush twice when metadata follows.
+            if changed.is_empty() {
+                self.backend.flush()?;
+            }
+            for (block, data) in &direct {
+                self.remember(*block, data);
+            }
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        if let Some(journal) = &mut self.journal {
+            // The journal's own pre-commit flush also makes `direct` durable.
+            journal.commit(&mut *self.backend, &changed, self.crash_after_commit)?;
+        } else {
+            let mut writer = BlockWriter::new(&mut *self.backend, self.block_size);
+            for (block, data) in &changed {
+                writer.push(*block, data)?;
+            }
+            writer.flush()?;
+            self.backend.flush()?;
+        }
+        for (block, data) in &changed {
+            self.remember(*block, data);
+        }
+        Ok(())
+    }
 }
 
 /// The process-wide io_manager vtable.  A single instance serves every mount;
@@ -119,8 +569,18 @@ unsafe extern "C" fn io_open(
     };
 
     let state = Box::new(ChannelState {
+        id,
         backend,
         name: CString::new(name_str).unwrap_or_default(),
+        block_size: 0,
+        journal: None,
+        transaction: None,
+        depth: 0,
+        data_depth: 0,
+        metadata: None,
+        read_cache: ReadCache::default(),
+        shadow: std::collections::HashMap::new(),
+        crash_after_commit: false,
     });
     let state_name = state.name.as_ptr() as *mut c_char;
     let state_ptr = Box::into_raw(state).cast::<c_void>();
@@ -149,9 +609,15 @@ unsafe extern "C" fn io_close(channel: sys::io_channel) -> Errcode {
     }
     let chan = Box::from_raw(channel);
     if !chan.private_data.is_null() {
-        // Drops the backend and the manager box; `chan.name` points into the
-        // ChannelState's CString, so it must not be freed separately.
-        drop(Box::from_raw(chan.private_data.cast::<ChannelState>()));
+        let state = Box::from_raw(chan.private_data.cast::<ChannelState>());
+        // libext2fs can reopen the same device under the same name (journal
+        // recovery does that after it has rewritten the filesystem).  Park the
+        // backend in the registry so the next `open` finds it again.
+        registry()
+            .lock()
+            .unwrap()
+            .backends
+            .insert(state.id, state.backend);
     }
     0
 }
@@ -178,6 +644,18 @@ unsafe fn state<'a>(channel: sys::io_channel) -> &'a mut ChannelState {
     &mut *(*channel).private_data.cast::<ChannelState>()
 }
 
+/// The channel state of an open filesystem, or `None` if `fs` is not ours.
+unsafe fn state_of<'a>(fs: sys::ext2_filsys) -> Option<&'a mut ChannelState> {
+    if fs.is_null() || (*fs).io.is_null() {
+        return None;
+    }
+    let private = (*((*fs).io)).private_data;
+    if private.is_null() {
+        return None;
+    }
+    Some(&mut *private.cast::<ChannelState>())
+}
+
 unsafe extern "C" fn io_read_blk64(
     channel: sys::io_channel,
     block: u64,
@@ -189,8 +667,8 @@ unsafe extern "C" fn io_read_blk64(
     }
     let (offset, size) = byte_range(block, count, (*channel).block_size as u32);
     let buf = std::slice::from_raw_parts_mut(data.cast::<u8>(), size);
-    match state(channel).backend.read_at(offset, buf) {
-        Ok(n) if n == size => 0,
+    match state(channel).read(offset, buf) {
+        Ok(()) => 0,
         _ => sys::EXT2_ET_SHORT_READ as Errcode,
     }
 }
@@ -215,8 +693,8 @@ unsafe extern "C" fn io_write_blk64(
     }
     let (offset, size) = byte_range(block, count, (*channel).block_size as u32);
     let buf = std::slice::from_raw_parts(data.cast::<u8>(), size);
-    match state(channel).backend.write_at(offset, buf) {
-        Ok(n) if n == size => 0,
+    match state(channel).write(offset, buf) {
+        Ok(()) => 0,
         _ => sys::EXT2_ET_SHORT_WRITE as Errcode,
     }
 }
@@ -250,8 +728,8 @@ unsafe extern "C" fn io_write_byte(
         return sys::EXT2_ET_INVALID_ARGUMENT as Errcode;
     }
     let buf = std::slice::from_raw_parts(data.cast::<u8>(), count as usize);
-    match state(channel).backend.write_at(offset as u64, buf) {
-        Ok(n) if n == count as usize => 0,
+    match state(channel).write(offset as u64, buf) {
+        Ok(()) => 0,
         _ => sys::EXT2_ET_SHORT_WRITE as Errcode,
     }
 }
@@ -266,9 +744,9 @@ unsafe extern "C" fn io_zeroout(channel: sys::io_channel, block: u64, count: u64
     let end = block.saturating_add(count);
     let mut cur = block;
     while cur < end {
-        match st.backend.write_at(cur * bs as u64, &zeros) {
-            Ok(n) if n == bs => {}
-            _ => return sys::EXT2_ET_SHORT_WRITE as Errcode,
+        match st.write(cur * bs as u64, &zeros) {
+            Ok(()) => {}
+            Err(_) => return sys::EXT2_ET_SHORT_WRITE as Errcode,
         }
         cur += 1;
     }
@@ -282,6 +760,252 @@ unsafe extern "C" fn io_cache_readahead(
 ) -> Errcode {
     0
 }
+
+// ---- the transaction interface used by `Fs` ---------------------------------
+
+/// Start (or join) an operation.  Nested operations share one transaction.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn begin(fs: sys::ext2_filsys) {
+    let Some(state) = state_of(fs) else { return };
+    state.depth += 1;
+    if state.transaction.is_none() {
+        state.transaction = Some(Transaction::default());
+    }
+}
+
+/// Leave an operation.  Returns true when the outermost operation ended and
+/// the caller should flush libext2fs and commit the transaction.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn end(fs: sys::ext2_filsys) -> bool {
+    let Some(state) = state_of(fs) else {
+        return false;
+    };
+    state.depth = state.depth.saturating_sub(1);
+    state.depth == 0
+}
+
+/// Are there writes waiting to be committed?
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn has_pending(fs: sys::ext2_filsys) -> bool {
+    state_of(fs)
+        .and_then(|state| state.transaction.as_ref())
+        .is_some_and(|tx| !tx.is_empty())
+}
+
+/// Number of bytes buffered in the current transaction.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn pending_bytes(fs: sys::ext2_filsys) -> usize {
+    state_of(fs)
+        .and_then(|state| state.transaction.as_ref())
+        .map(|tx| tx.blocks.values().map(Vec::len).sum())
+        .unwrap_or(0)
+}
+
+/// Commit the pending transaction (journal + checkpoint, or a plain write).
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn commit(fs: sys::ext2_filsys) -> io::Result<()> {
+    match state_of(fs) {
+        Some(state) => state.finish_transaction(),
+        None => Ok(()),
+    }
+}
+
+/// Mark the next writes as file contents rather than filesystem metadata.
+///
+/// Data blocks skip the journal and are written straight to their final
+/// location, but [`commit`] still makes them durable before the metadata that
+/// points at them (ext4's `data=ordered` guarantee).  Nested calls are fine.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn begin_data(fs: sys::ext2_filsys) {
+    if let Some(state) = state_of(fs) {
+        state.data_depth += 1;
+    }
+}
+
+/// Leave a [`begin_data`] section.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn end_data(fs: sys::ext2_filsys) {
+    if let Some(state) = state_of(fs) {
+        state.data_depth = state.data_depth.saturating_sub(1);
+    }
+}
+
+/// Install the journal once the filesystem is open.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn set_journal(fs: sys::ext2_filsys, journal: Journal) {
+    if let Some(state) = state_of(fs) {
+        state.journal = Some(journal);
+    }
+}
+
+/// Tell the channel the filesystem block size (needed to slice byte ranges).
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn set_block_size(fs: sys::ext2_filsys, block_size: u32) {
+    if let Some(state) = state_of(fs) {
+        state.block_size = block_size;
+    }
+    // Rebuild the metadata map here too: journal replay reopens the
+    // filesystem, so group descriptors move to a new allocation.
+    if let Some(state) = state_of(fs) {
+        state.metadata = MetadataMap::new(fs).map(std::sync::Arc::new);
+    }
+}
+
+/// Id of the next journal transaction, if journaling is active.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn journal_sequence(fs: sys::ext2_filsys) -> Option<u32> {
+    state_of(fs).and_then(|state| state.journal.as_ref().map(Journal::sequence))
+}
+
+/// Mark the journal empty on a clean unmount.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn empty_journal(fs: sys::ext2_filsys) -> io::Result<()> {
+    match state_of(fs) {
+        Some(state) => {
+            state.read_cache.clear();
+            match &mut state.journal {
+                Some(journal) => journal.mark_empty(&mut *state.backend),
+                None => Ok(()),
+            }
+        }
+        None => Ok(()),
+    }
+}
+
+/// Make sure the on-disk superblock keeps the "needs recovery" bit set.
+///
+/// `ext2fs_flush` deliberately clears `EXT2_FEATURE_INCOMPAT_RECOVER` in the
+/// copy it writes (the kernel sets it only for the whole mount), but a crash
+/// in the middle of our checkpoint needs it: e2fsck and the Linux kernel only
+/// replay a log when this bit is set.  The superblock is part of the
+/// transaction that is about to be committed, so flip the bit (and refresh
+/// the metadata checksum) there.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn force_recover_bit(fs: sys::ext2_filsys) {
+    let Some(state) = state_of(fs) else { return };
+    let Some(tx) = state.transaction.as_mut() else {
+        return;
+    };
+    let (block, offset) = if state.block_size == 1024 {
+        (1, 0usize)
+    } else {
+        (0, 1024usize)
+    };
+    let Some(data) = tx.blocks.get_mut(&block) else {
+        return;
+    };
+    let Some(sb) = data.get_mut(offset..offset + 1024) else {
+        return;
+    };
+    if sb.len() < 0x64 {
+        return;
+    }
+    // s_feature_incompat is a little-endian 32-bit word at offset 0x60.
+    let mut bits = u32::from_le_bytes([sb[0x60], sb[0x61], sb[0x62], sb[0x63]]);
+    if bits & FS_FEATURE_RECOVER != 0 {
+        return;
+    }
+    bits |= FS_FEATURE_RECOVER;
+    sb[0x60..0x64].copy_from_slice(&bits.to_le_bytes());
+    let _ = sys::ext2fs_superblock_csum_set(fs, sb.as_mut_ptr().cast());
+}
+
+/// Flush everything the backend has buffered.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn flush_device(fs: sys::ext2_filsys) -> io::Result<()> {
+    match state_of(fs) {
+        Some(state) => state.backend.flush(),
+        None => Ok(()),
+    }
+}
+
+/// Test hook: make commits stop after their durable log entry and skip the
+/// checkpoint, so a test can exercise journal replay.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn set_crash_after_commit(fs: sys::ext2_filsys, on: bool) {
+    if let Some(state) = state_of(fs) {
+        state.crash_after_commit = on;
+    }
+}
+
+/// Read a whole filesystem block, bypassing the transaction buffer.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn read_raw(fs: sys::ext2_filsys, block: u64, buf: &mut [u8]) -> io::Result<()> {
+    let Some(state) = state_of(fs) else {
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "no channel"));
+    };
+    state
+        .backend
+        .read_exact_at(block * state.block_size as u64, buf)
+}
+
+/// Write a whole filesystem block, bypassing the transaction buffer.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn write_raw(fs: sys::ext2_filsys, block: u64, buf: &[u8]) -> io::Result<()> {
+    let Some(state) = state_of(fs) else {
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "no channel"));
+    };
+    let bs = state.block_size as u64;
+    state.invalidate_read_cache(block * bs, buf.len() as u64);
+    // Keep the shadow honest: a later transaction that writes this block must
+    // not be compared against a stale copy.
+    if buf.len() as u64 == bs {
+        state.remember(block, buf);
+    } else {
+        state.shadow.remove(&block);
+    }
+    state.backend.write_all_at(block * bs, buf)
+}
+
+// ---- helpers used by `Fs` ---------------------------------------------------
 
 /// libext2fs block size for a mount, read back from the open filesystem.
 ///

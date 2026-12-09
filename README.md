@@ -25,8 +25,8 @@ ext4win unmount                       # stop the running mount (Ctrl+C works too
 | 0 | vendored libext2fs builds with MSVC, Rust `io_manager`, `info` | done |
 | 1 | read-only mount, directory/file reads, symlinks, disk backend | done |
 | 2 | create/write/truncate/rename/delete/mkdir/symlink, dirty-volume model | done |
-| 3 | block cache, >1 dispatcher thread, packaging | partial (serialized single-threaded dispatcher; no cache yet) |
-| 4 | jbd2 transactional writes, xattrs as streams, installer | not started |
+| 3 | jbd2 transactional writes and replay, batching, read-ahead | done |
+| 4 | xattrs as streams, >1 dispatcher thread, installer | not started |
 
 The `ext4fs` crate and its write path are covered by tests that run `e2fsck -fn`
 after every scripted operation, on ext2, ext3, ext4, 1 KiB-block, no-64bit,
@@ -124,11 +124,77 @@ For a logon mount, put a hidden launcher in `shell:startup` that resolves the
 volume by disk serial and runs the command above; `ext4win unmount` (no
 arguments) stops it again.
 
+## Journaling and crash safety
+
+A read/write mount keeps `EXT2_FEATURE_INCOMPAT_RECOVER` set for the whole
+session and writes every metadata change as a real JBD2 transaction:
+
+* **Writing** — `crates/ext4fs/src/journal.rs` implements the writer side of the
+  JBD2 format (descriptor, data, commit blocks, escape tags, UUID, optional
+  v2/v3 checksums). libext2fs has no public API for this, so it is written in
+  Rust; **replay** reuses e2fsprogs' own code (`debugfs/journal.c` plus
+  `e2fsck/recovery.c` and `revoke.c`, compiled into `ext2fs_journal`), the same
+  way fuse2fs does.
+* **One transaction at a time** — each commit is written to the log and
+  immediately checkpointed, so the log never holds more than one transaction
+  and no revoke records are needed. The log entry stays valid until the
+  checkpoint is complete, which is what makes a crash mid-checkpoint
+  recoverable.
+* **Data blocks bypass the log** (ext4's default `data=ordered`): file contents
+  go straight to their final blocks, but are flushed before the metadata
+  transaction that points at them commits. Block-level metadata (bitmaps, inode
+  tables, extent-tree blocks, group descriptors, superblock) is always
+  journalled, even when libext2fs writes it from inside a file write.
+* **Mount** — a `needs_recovery` volume is replayed instead of refused, so a
+  crash, a killed process or an unplugged stick recovers automatically; a
+  read-only mount of a recovery-pending volume still refuses.
+* **Commit points** — an explicit flush (`FlushFileBuffers`), an unmount, or
+  32 MiB of pending work. Handle closes coalesce into at most one commit per
+  second, because Windows never promises durability on `close` and one device
+  cache drain per file dominates a bulk copy.
+* **Clean unmount** empties the log, clears `RECOVER`, sets `EXT2_VALID_FS` and
+  flushes the superblock.
+
+## Performance
+
+The I/O path is shaped by cheap-flash behaviour rather than by libext2fs:
+a USB stick needs about a millisecond per `WriteFile` regardless of size, stalls
+for seconds when a write jumps to a fresh erase block, and a single
+`SYNCHRONIZE CACHE` costs milliseconds to seconds. The driver therefore:
+
+* **coalesces block writes** into runs of up to 8 MiB (`io::BlockWriter`); 8 MiB
+  of data as 2048 separate 4 KiB writes took 2436 ms on the test stick, the same
+  bytes in one call took 87 ms;
+* **skips unchanged blocks** — libext2fs rewrites every initialised bitmap on
+  each flush, and an in-memory shadow of the last on-disk contents
+  (`iomanager::ChannelState::shadow`) makes that comparison free instead of one
+  device read per block;
+* **reads ahead sequentially** up to 8 MiB, which turns libext2fs' one-block
+  `read_blk` calls into large device reads;
+* **batches commits** (32 MiB / 1 s) so a bulk copy does not pay a journal flush
+  per file.
+
+Measured through the driver on the target stick (4 KiB blocks, 62 GB):
+
+| operation | before | after |
+|---|---|---|
+| create a small file (create + write + close) | 55.2 s | 64 ms |
+| write 1 MiB + close | 72.5 s | 83 ms |
+| write 8 MiB + close | — | 190 ms |
+| read 8 MiB | — | 110 ms |
+| write 128 MiB (1 MiB chunks) | — | 8.3 s (≈16 MB/s; the raw device does ≈36 MB/s) |
+| read 128 MiB | — | 1.1 s (≈117 MB/s; raw device ≈126 MB/s) |
+| 200 small files | > 600 s (timed out) | 8.9 s, before commit batching was added |
+
+On an SSD image the same build does 200 tiny files in 389 ms (13.4 s before
+commit batching), reads at ~1 GB/s and copies at ~35 MB/s (that disk's own write
+speed), so the remaining large-file limit is the device, not the driver.
+
 ## Limitations (v1)
 
-* **No transaction/journal writes.** Metadata is written in place; a crash can
-  leave the filesystem needing `e2fsck`, which the driver forces by leaving the
-  volume marked dirty. Journal replay is not implemented.
+* **Journal checksum v1 is not written** (it is ancient and transaction-wide);
+  such images fall back to plain synchronous writes with a warning. External
+  journals are not supported.
 * **ACLs are not synthesized.** `get_security_by_name` returns a zero-length
   descriptor, which makes WinFsp skip access checks. `--uid`/`--gid` only set
   ownership of newly created files.
@@ -145,10 +211,12 @@ arguments) stops it again.
   metadata writes raw volumes reject.
 * `ext4win unmount` (or `unmount <pid>`) stops a mount through a named event;
   Ctrl+C also stops it. Both flush everything and mark the volume clean. If the
-  process is killed instead, the volume stays marked dirty and the next
-  read/write mount requires `e2fsck` first. **Unmount before unplugging a USB
-  drive**: pulling a mounted filesystem is treated as a crash.
-* Performance is modest: one serialized dispatcher thread and no block cache.
+  process is killed instead, the volume stays marked dirty with a replayable
+  log, and the next read/write mount replays it. **Unmount before unplugging a
+  USB drive**: pulling a mounted filesystem is treated as a crash (recoverable,
+  but the last seconds of writes may be lost).
+* All operations go through one serialized dispatcher thread, because libext2fs
+  is not thread-safe.
 
 ## Tests
 
@@ -158,8 +226,10 @@ cargo test --workspace            # layout, name mapping, read and write paths
 ```
 
 The write tests copy an image, run the scripted operations, then
-`wsl e2fsck -fn` the result and reopen it. Run them after changing anything in
-`crates/ext4fs`.
+`wsl e2fsck -fn` the result and reopen it. `write_images.rs` also covers journal
+replay: it commits a transaction and skips the checkpoint on purpose, then
+checks that `e2fsck -fy` recovers both a small file and a 300 KB multi-block
+file. Run them after changing anything in `crates/ext4fs`.
 
 ## License
 

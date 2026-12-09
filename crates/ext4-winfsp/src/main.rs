@@ -349,6 +349,7 @@ fn cmd_mount(
     }
 
     let read_only = fs.is_read_only();
+    let journaling = fs.journaling();
     let sb = fs.superblock().clone();
     let driver = Driver::new(fs, hide_dotfiles, uid, gid);
 
@@ -372,9 +373,10 @@ fn cmd_mount(
     let stop = stop_signals();
     let pid = std::process::id();
     println!(
-        "mounted {}{} on {mountpoint} (pid {pid}; Ctrl+C or `ext4win unmount {pid}` to stop)",
+        "mounted {}{} on {mountpoint} (pid {pid}{}; Ctrl+C or `ext4win unmount {pid}` to stop)",
         source.describe(),
-        if read_only { " (read-only)" } else { "" }
+        if read_only { " (read-only)" } else { "" },
+        if journaling { ", journaling" } else { "" }
     );
     FileSystemHost::<Driver>::start(&mut host).context("WinFsp dispatcher failed")?;
     let _ = stop.recv();
@@ -407,6 +409,11 @@ fn stop_signals() -> std::sync::mpsc::Receiver<()> {
     let _ = SIGNAL.set(tx.clone());
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(handler), 1);
+        // Ask to be told about logoff/shutdown before most other processes,
+        // and do not let Windows display a "blocked shutdown" prompt: the
+        // teardown is quick, and a hard kill is now survivable thanks to the
+        // journal.
+        windows_sys::Win32::System::Threading::SetProcessShutdownParameters(0x3FF, 0x1);
     }
 
     if let Some(handle) = create_stop_event() {

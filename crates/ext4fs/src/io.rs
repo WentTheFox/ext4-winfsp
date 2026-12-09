@@ -51,6 +51,72 @@ pub trait Backend: Send {
     }
 }
 
+/// Largest device write issued by [`BlockWriter`].
+///
+/// Bigger runs amortise the per-call cost better, but they delay the first
+/// byte of the next run; 8 MiB keeps a single `WriteFile` under ~100 ms.
+pub const MAX_RUN_BYTES: usize = 8 << 20;
+
+/// Writes whole blocks, merging contiguous runs into one device write.
+///
+/// A cheap USB stick needs about a millisecond to accept *any* `WriteFile`,
+/// whether it carries 4 KiB or 4 MiB, so issuing a block per call caps
+/// throughput at a few MB/s.  Measured on the target stick: 8 MiB as 2048
+/// separate 4 KiB writes took 2436 ms, while the same 8 MiB in one call took
+/// 87 ms.  Merging adjacent blocks is therefore worth ~25x.
+pub struct BlockWriter<'a> {
+    backend: &'a mut dyn Backend,
+    block_size: u64,
+    /// Blocks queued for the run that has not been issued yet.
+    buf: Vec<u8>,
+    /// First block of the queued run, or `None` when the run is empty.
+    first: Option<u64>,
+}
+
+impl<'a> BlockWriter<'a> {
+    pub fn new(backend: &'a mut dyn Backend, block_size: u32) -> Self {
+        Self {
+            backend,
+            block_size: block_size as u64,
+            buf: Vec::new(),
+            first: None,
+        }
+    }
+
+    /// Queue `data` for `block`, issuing the previous run if it continues
+    /// somewhere else.
+    pub fn push(&mut self, block: u64, data: &[u8]) -> io::Result<()> {
+        if data.len() as u64 != self.block_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "block writer got a partial block",
+            ));
+        }
+        let continues = match self.first {
+            Some(first) => block == first + (self.buf.len() as u64 / self.block_size),
+            None => false,
+        };
+        if !continues || self.buf.len() + data.len() > MAX_RUN_BYTES {
+            self.flush()?;
+            self.first = Some(block);
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Issue the queued run, if any.
+    pub fn flush(&mut self) -> io::Result<()> {
+        let Some(first) = self.first.take() else {
+            return Ok(());
+        };
+        let result = self
+            .backend
+            .write_all_at(first * self.block_size, &self.buf);
+        self.buf.clear();
+        result
+    }
+}
+
 /// An ext4 image stored in an ordinary file or on a raw block device.
 pub struct FileBackend {
     file: File,
