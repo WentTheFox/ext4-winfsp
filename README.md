@@ -13,6 +13,7 @@ ext4win list                          # find ext4 partitions on physical disks
 ext4win info disk.img                 # superblock, features, mount verdict
 ext4win mount disk.img X:             # read/write drive letter
 ext4win mount disk.img X: --ro        # read-only
+ext4win mount \\.\G: X:               # a volume/partition handle (no admin needed)
 ext4win mount --disk 1 --partition 2 Y:
 ```
 
@@ -108,7 +109,10 @@ the installed driver.
   links are reported correctly and preserved.
 * xattrs are preserved untouched but not exposed as alternate data streams.
 * The raw-disk backend needs an elevated process and a partition number; the
-  driver parses MBR/GPT itself and does not lock individual volumes yet.
+  driver parses MBR/GPT itself. A single partition can instead be passed as a
+  volume handle (`\\.\G:`), which Windows lets the interactive user open
+  without elevation; the driver then does read-modify-write for the unaligned
+  metadata writes raw volumes reject.
 * `ext4win unmount` is not implemented; stop the `mount` process (Ctrl+C) and
   the drive letter disappears. Because there is no transactional journal, a
   Ctrl+C is treated like a crash: the volume stays marked dirty and the next

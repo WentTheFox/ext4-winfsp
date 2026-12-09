@@ -51,11 +51,14 @@ pub trait Backend: Send {
     }
 }
 
-/// An ext4 image stored in an ordinary file.
+/// An ext4 image stored in an ordinary file or on a raw block device.
 pub struct FileBackend {
     file: File,
     size: u64,
     writable: bool,
+    /// Required I/O alignment for raw devices; 0 for ordinary files, where
+    /// any offset and length are fine.
+    alignment: u64,
 }
 
 impl FileBackend {
@@ -64,25 +67,201 @@ impl FileBackend {
             .read(true)
             .write(!read_only)
             .open(path.as_ref())?;
-        let size = file.metadata()?.len();
+        let (size, alignment) = size_and_alignment(&file)?;
         Ok(Self {
             file,
             size,
             writable: !read_only,
+            alignment,
         })
     }
+}
+
+/// Size and I/O alignment of an open file or device.
+///
+/// `File::metadata()` and `GetFileSizeEx` both fail with
+/// `ERROR_INVALID_FUNCTION` on a volume handle (`\\.\X:`), so device handles
+/// are measured with `IOCTL_DISK_GET_LENGTH_INFO`.  Raw devices also reject
+/// unaligned reads and writes with `ERROR_INVALID_PARAMETER`, hence the
+/// alignment.
+fn size_and_alignment(file: &File) -> io::Result<(u64, u64)> {
+    match file.metadata() {
+        Ok(meta) if meta.len() > 0 => Ok((meta.len(), 0)),
+        _ => Ok((device_length(file)?, device_alignment(file).unwrap_or(512))),
+    }
+}
+
+#[cfg(windows)]
+fn device_ioctl(file: &File, code: u32, out: &mut [u8]) -> io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            handle: *mut c_void,
+            code: u32,
+            inbuf: *mut c_void,
+            inlen: u32,
+            outbuf: *mut c_void,
+            outlen: u32,
+            ret: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            code,
+            std::ptr::null_mut(),
+            0,
+            out.as_mut_ptr().cast::<c_void>(),
+            out.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn device_length(file: &File) -> io::Result<u64> {
+    const IOCTL_DISK_GET_LENGTH_INFO: u32 = 0x0007_405C;
+    let mut length = [0u8; 8];
+    device_ioctl(file, IOCTL_DISK_GET_LENGTH_INFO, &mut length)?;
+    Ok(u64::from_le_bytes(length))
+}
+
+#[cfg(windows)]
+fn device_alignment(file: &File) -> Option<u64> {
+    const IOCTL_DISK_GET_DRIVE_GEOMETRY: u32 = 0x0007_0000;
+    let mut geometry = [0u8; 32];
+    device_ioctl(file, IOCTL_DISK_GET_DRIVE_GEOMETRY, &mut geometry).ok()?;
+    // DISK_GEOMETRY: Cylinders (i64), MediaType (u32), TracksPerCylinder (u32),
+    // SectorsPerTrack (u32), BytesPerSector (u32).
+    let bytes = u32::from_le_bytes(geometry[20..24].try_into().ok()?);
+    (bytes > 0).then_some(bytes as u64)
+}
+
+#[cfg(not(windows))]
+fn device_length(file: &File) -> io::Result<u64> {
+    Ok(file.metadata()?.len())
+}
+
+#[cfg(not(windows))]
+fn device_alignment(_file: &File) -> Option<u64> {
+    None
+}
+
+/// Read exactly `buf.len()` bytes, looping over short transfers.
+#[cfg(windows)]
+fn read_fully(file: &mut File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0;
+    while done < buf.len() {
+        match file.seek_read(&mut buf[done..], offset + done as u64) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short read from backing device",
+                ))
+            }
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Write all of `buf`, looping over short transfers.
+#[cfg(windows)]
+fn write_fully(file: &mut File, offset: u64, buf: &[u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0;
+    while done < buf.len() {
+        match file.seek_write(&buf[done..], offset + done as u64) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short write to backing device",
+                ))
+            }
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Byte range covering `offset..offset+len`, expanded to device alignment.
+#[cfg(windows)]
+fn aligned_range(offset: u64, len: u64, alignment: u64, size: u64) -> (u64, u64) {
+    let start = offset - offset % alignment;
+    let end = (offset + len).div_ceil(alignment) * alignment;
+    let end = end.min(size - size % alignment);
+    (start, end.max(start))
+}
+
+#[cfg(not(windows))]
+fn device_length(file: &File) -> io::Result<u64> {
+    Ok(file.metadata()?.len())
 }
 
 #[cfg(windows)]
 impl Backend for FileBackend {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-        use std::os::windows::fs::FileExt;
-        self.file.seek_read(buf, offset)
+        if self.alignment == 0
+            || (offset % self.alignment == 0 && buf.len() as u64 % self.alignment == 0)
+        {
+            read_fully(&mut self.file, offset, buf)?;
+            return Ok(buf.len());
+        }
+        let (start, end) = aligned_range(offset, buf.len() as u64, self.alignment, self.size);
+        if end - start < buf.len() as u64 || offset + buf.len() as u64 > end {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "read crosses the end of the device",
+            ));
+        }
+        let mut tmp = vec![0u8; (end - start) as usize];
+        read_fully(&mut self.file, start, &mut tmp)?;
+        let skip = (offset - start) as usize;
+        buf.copy_from_slice(&tmp[skip..skip + buf.len()]);
+        Ok(buf.len())
     }
 
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<usize> {
-        use std::os::windows::fs::FileExt;
-        self.file.seek_write(buf, offset)
+        if self.alignment == 0
+            || (offset % self.alignment == 0 && buf.len() as u64 % self.alignment == 0)
+        {
+            write_fully(&mut self.file, offset, buf)?;
+            return Ok(buf.len());
+        }
+        let (start, end) = {
+            let start = offset - offset % self.alignment;
+            let end = (offset + buf.len() as u64).div_ceil(self.alignment) * self.alignment;
+            let end = end.min(self.size - self.size % self.alignment);
+            (start, end.max(start))
+        };
+        if end - start < buf.len() as u64 || offset + buf.len() as u64 > end {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "write crosses the end of the device",
+            ));
+        }
+        let mut tmp = vec![0u8; (end - start) as usize];
+        read_fully(&mut self.file, start, &mut tmp)?;
+        let skip = (offset - start) as usize;
+        tmp[skip..skip + buf.len()].copy_from_slice(buf);
+        write_fully(&mut self.file, start, &tmp)?;
+        Ok(buf.len())
     }
 
     fn size(&self) -> u64 {
@@ -353,5 +532,44 @@ mod windows_impl {
         fn is_read_only(&self) -> bool {
             !self.writable
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_ranges_cover_the_request() {
+        assert_eq!(aligned_range(0, 4096, 512, 1 << 20), (0, 4096));
+        // libext2fs patches s_mtime/s_mnt_count with a six-byte write at 1068.
+        assert_eq!(aligned_range(1068, 6, 512, 1 << 20), (1024, 1536));
+        assert_eq!(aligned_range(4095, 1, 512, 4096), (3584, 4096));
+        // The aligned end is clamped to the last whole sector.
+        assert_eq!(aligned_range(3000, 1096, 512, 4096), (2560, 4096));
+    }
+
+    #[test]
+    fn unaligned_io_does_read_modify_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.img");
+        let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        let mut backend = FileBackend::open(&path, false).unwrap();
+        // Pretend this is a raw device with 512-byte sectors.
+        backend.alignment = 512;
+
+        backend.write_at(1068, b"ABCDEF").unwrap();
+
+        let mut patch = [0u8; 6];
+        backend.read_at(1068, &mut patch).unwrap();
+        assert_eq!(&patch, b"ABCDEF");
+
+        let mut whole = vec![0u8; 4096];
+        backend.read_at(0, &mut whole).unwrap();
+        assert_eq!(whole[..1024], data[..1024]);
+        assert_eq!(&whole[1068..1074], b"ABCDEF");
+        assert_eq!(whole[1074..], data[1074..]);
     }
 }
