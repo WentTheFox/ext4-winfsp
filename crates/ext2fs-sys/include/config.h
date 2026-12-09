@@ -154,6 +154,12 @@
 #ifndef __restrict
 #define __restrict __restrict
 #endif
+/* rbtree.h uses __GNUC_PREREQ in an #if without including the GCC guard in
+ * compiler.h; newer MSVC rejects an undefined function-like macro there
+ * (C7780).  We are not GCC, so every prerequisite is false. */
+#ifndef __GNUC_PREREQ
+#define __GNUC_PREREQ(maj, min) 0
+#endif
 
 #ifndef _SSIZE_T_DEFINED
 #define _SSIZE_T_DEFINED
