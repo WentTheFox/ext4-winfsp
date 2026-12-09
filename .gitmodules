@@ -1,0 +1,3 @@
+[submodule "vendor/e2fsprogs"]
+	path = vendor/e2fsprogs
+	url = https://github.com/tytso/e2fsprogs.git

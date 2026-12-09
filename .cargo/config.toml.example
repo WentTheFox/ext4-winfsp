@@ -1,0 +1,5 @@
+# Copy this file to .cargo/config.toml if WinFsp is not installed system-wide
+# (for example when you only extracted the MSI with `msiexec /a`).
+#
+# [env]
+# WINFSP_INSTALL_DIR = "D:\\path\\to\\winfsp-sdk"

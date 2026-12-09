@@ -1,0 +1,21 @@
+ext4-winfsp is licensed GPL-3.0-only (see LICENSE).
+
+It combines several third-party components:
+
+  * libext2fs, from e2fsprogs 1.47.4 (vendor/e2fsprogs), LGPL-2.0.  It is
+    statically linked into ext2fs-sys.  LGPL-2.0 section 3 permits converting
+    the terms to GPL-2.0-or-later; the combined work is distributed under
+    GPL-3.0.
+
+  * The winfsp and winfsp-sys Rust crates (winfsp-rs, GPL-3.0).  They are linked
+    into ext4win, which is why the effective license of the binary is
+    GPL-3.0-only rather than the "or later" choice libext2fs alone would allow.
+
+  * WinFsp itself (https://github.com/winfsp/winfsp) is licensed GPLv3 with an
+    additional FLOSS exception.  ext4win dynamically links the installed
+    winfsp-x64.dll; the WinFsp SDK is not redistributed in this repository.
+
+The source of every dependency is available: e2fsprogs as a pinned git
+submodule, and the Rust crates from crates.io / their upstream repositories.
+
+Copyright (C) 2026 WentTheFox and contributors.

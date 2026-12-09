@@ -1,0 +1,7 @@
+/target
+/tests/images/generated
+/tests/artifacts
+/.winfsp-sdk
+*.pdb
+*.lib.tmp
+.cargo/config.toml

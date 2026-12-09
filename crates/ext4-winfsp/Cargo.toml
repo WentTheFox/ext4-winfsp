@@ -1,0 +1,29 @@
+[package]
+name = "ext4-winfsp"
+description = "User-mode read/write ext4 driver for Windows, built on WinFsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "ext4win"
+path = "src/main.rs"
+
+[dependencies]
+ext4fs = { workspace = true }
+ext2fs-sys = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+widestring = "1"
+# winfsp-sys is a direct dependency only so we can turn on its `docsrs`
+# feature: that makes it use the committed bindings instead of running
+# bindgen, so building does not require libclang.
+winfsp-sys = { version = "0.12", default-features = false, features = ["docsrs"] }
+winfsp = { version = "0.13", default-features = false, features = ["handle-util"] }
+
+[build-dependencies]
+anyhow = "1"

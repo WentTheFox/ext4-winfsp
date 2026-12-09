@@ -1,0 +1,744 @@
+//! The WinFsp `FileSystemContext` implementation that drives an [`ext4fs::Fs`].
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use ext4fs::{DirEntry, Error as Ext4Error, Fs, Inode};
+use widestring::{U16CStr, U16CString};
+use winfsp::filesystem::{
+    DirBuffer, DirInfo, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo, VolumeInfo,
+    WideNameInfo,
+};
+use winfsp::FspError;
+
+use crate::map;
+
+const FILE_OPEN: u32 = 1;
+const FILE_CREATE: u32 = 2;
+const FILE_OPEN_IF: u32 = 3;
+const FILE_OVERWRITE: u32 = 4;
+const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+
+const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034u32 as i32;
+const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035u32 as i32;
+const STATUS_DIRECTORY_NOT_EMPTY: i32 = 0xC000_0101u32 as i32;
+const STATUS_MEDIA_WRITE_PROTECTED: i32 = 0xC000_00A2u32 as i32;
+const STATUS_DISK_FULL: i32 = 0xC000_007Fu32 as i32;
+const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
+const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+
+fn nt(status: i32) -> FspError {
+    FspError::NTSTATUS(status)
+}
+
+/// Map an ext4 engine error onto an NTSTATUS.  Kept as a free function because
+/// both types are foreign to this crate (the orphan rule forbids a `From`
+/// impl).
+fn fsp_err(e: Ext4Error) -> FspError {
+    match &e {
+        Ext4Error::NotFound => nt(STATUS_OBJECT_NAME_NOT_FOUND),
+        Ext4Error::Exists => nt(STATUS_OBJECT_NAME_COLLISION),
+        Ext4Error::NotEmpty => nt(STATUS_DIRECTORY_NOT_EMPTY),
+        Ext4Error::ReadOnly => nt(STATUS_MEDIA_WRITE_PROTECTED),
+        Ext4Error::Unsupported(_) | Ext4Error::Unimplemented(_) => nt(STATUS_NOT_SUPPORTED),
+        Ext4Error::Invalid(_) => nt(STATUS_INVALID_PARAMETER),
+        Ext4Error::DirectoryFull => nt(STATUS_DISK_FULL),
+        Ext4Error::Io(io) => {
+            if let Some(raw) = io.raw_os_error() {
+                FspError::WIN32(raw as u32)
+            } else {
+                FspError::IO(io.kind())
+            }
+        }
+        Ext4Error::Ext2 { code, .. } => match *code {
+            c if c == ext4fs_err(sys::EXT2_ET_FILE_NOT_FOUND) => nt(STATUS_OBJECT_NAME_NOT_FOUND),
+            c if c == ext4fs_err(sys::EXT2_ET_DIR_EXISTS) => nt(STATUS_OBJECT_NAME_COLLISION),
+            c if c == ext4fs_err(sys::EXT2_ET_RO_FILSYS) => nt(STATUS_MEDIA_WRITE_PROTECTED),
+            c if c == ext4fs_err(sys::EXT2_ET_BLOCK_ALLOC_FAIL)
+                || c == ext4fs_err(sys::EXT2_ET_INODE_ALLOC_FAIL) =>
+            {
+                nt(STATUS_DISK_FULL)
+            }
+            _ => nt(0xC000_00E9u32 as i32), // STATUS_UNEXPECTED_IO_ERROR
+        },
+    }
+}
+
+use ext2fs_sys as sys;
+use std::sync::MutexGuard;
+
+fn ext4fs_err(v: u32) -> ext2fs_sys::errcode_t {
+    v as ext2fs_sys::errcode_t
+}
+
+/// A locked `Fs` that converts engine errors to WinFsp errors at the call
+/// site, so the trait implementation can use `?` normally.
+struct FsGuard<'a>(MutexGuard<'a, Fs>);
+
+impl<'a> FsGuard<'a> {
+    fn new(guard: MutexGuard<'a, Fs>) -> Self {
+        Self(guard)
+    }
+
+    fn read_inode(&mut self, ino: u32) -> winfsp::Result<Inode> {
+        self.0.read_inode(ino).map_err(fsp_err)
+    }
+    fn write_inode(&mut self, ino: u32, inode: &mut Inode) -> winfsp::Result<()> {
+        self.0.write_inode(ino, inode).map_err(fsp_err)
+    }
+    fn lookup(&mut self, dir: u32, name: &[u8]) -> winfsp::Result<Option<u32>> {
+        self.0.lookup(dir, name).map_err(fsp_err)
+    }
+    fn resolve(&mut self, components: &[&[u8]]) -> winfsp::Result<u32> {
+        self.0.resolve(components).map_err(fsp_err)
+    }
+    fn read_dir(&mut self, dir: u32) -> winfsp::Result<Vec<DirEntry>> {
+        self.0.read_dir(dir).map_err(fsp_err)
+    }
+    fn readlink(&mut self, ino: u32) -> winfsp::Result<Vec<u8>> {
+        self.0.readlink(ino).map_err(fsp_err)
+    }
+    fn open_file(&mut self, ino: u32, write: bool) -> winfsp::Result<ext4fs::Ext2File> {
+        self.0.open_file(ino, write).map_err(fsp_err)
+    }
+    fn create_file(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> winfsp::Result<u32> {
+        self.0
+            .create_file(parent, name, mode, uid, gid)
+            .map_err(fsp_err)
+    }
+    fn mkdir(&mut self, parent: u32, name: &[u8], mode: u32) -> winfsp::Result<u32> {
+        self.0.mkdir(parent, name, mode).map_err(fsp_err)
+    }
+    fn symlink(&mut self, parent: u32, name: &[u8], target: &[u8]) -> winfsp::Result<u32> {
+        self.0.symlink(parent, name, target).map_err(fsp_err)
+    }
+    fn unlink(&mut self, parent: u32, name: &[u8], ino: u32) -> winfsp::Result<()> {
+        self.0.unlink(parent, name, ino).map_err(fsp_err)
+    }
+    fn rename(
+        &mut self,
+        old_parent: u32,
+        old_name: &[u8],
+        new_parent: u32,
+        new_name: &[u8],
+        replace: bool,
+    ) -> winfsp::Result<()> {
+        self.0
+            .rename(old_parent, old_name, new_parent, new_name, replace)
+            .map_err(fsp_err)
+    }
+    fn truncate(&mut self, ino: u32, size: u64) -> winfsp::Result<()> {
+        self.0.truncate(ino, size).map_err(fsp_err)
+    }
+    fn flush(&mut self) -> winfsp::Result<()> {
+        self.0.flush().map_err(fsp_err)
+    }
+}
+
+impl std::ops::Deref for FsGuard<'_> {
+    type Target = Fs;
+    fn deref(&self) -> &Fs {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for FsGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Fs {
+        &mut self.0
+    }
+}
+
+/// An open handle.  WinFsp hands this back on every subsequent operation.
+pub struct FileContext {
+    ino: u32,
+    parent: u32,
+    name: Vec<u8>,
+    is_dir: bool,
+    delete: AtomicBool,
+    deleted: AtomicBool,
+    dir_buffer: DirBuffer,
+}
+
+pub struct Driver {
+    fs: Mutex<Fs>,
+    hide_dotfiles: bool,
+    uid: u32,
+    gid: u32,
+    read_only: bool,
+}
+
+impl Driver {
+    pub fn new(fs: Fs, hide_dotfiles: bool, uid: u32, gid: u32) -> Self {
+        let read_only = fs.is_read_only();
+        Self {
+            fs: Mutex::new(fs),
+            hide_dotfiles,
+            uid,
+            gid,
+            read_only,
+        }
+    }
+
+    fn resolve_components(
+        &self,
+        fs: &mut FsGuard<'_>,
+        components: &[Vec<u8>],
+    ) -> winfsp::Result<u32> {
+        let refs: Vec<&[u8]> = components.iter().map(|v| v.as_slice()).collect();
+        fs.resolve(&refs).map_err(Into::into)
+    }
+
+    /// Split `\a\b\c` into the parent inode and the final component.
+    fn split_parent(&self, fs: &mut FsGuard<'_>, path: &U16CStr) -> winfsp::Result<(u32, Vec<u8>)> {
+        let mut components = map::path_to_components(path);
+        if components.is_empty() {
+            return Err(nt(STATUS_INVALID_PARAMETER));
+        }
+        let name = components.pop().unwrap();
+        if name.is_empty() || name.len() > 255 {
+            return Err(nt(STATUS_INVALID_PARAMETER));
+        }
+        let parent = self.resolve_components(fs, &components)?;
+        Ok((parent, name))
+    }
+
+    fn make_file_info(
+        &self,
+        fs: &mut FsGuard<'_>,
+        ino: u32,
+        name: &[u8],
+    ) -> winfsp::Result<FileInfo> {
+        let inode = fs.read_inode(ino)?;
+        let mut info = FileInfo::default();
+        map::fill_file_info(&mut info, &inode, ino, name, self.hide_dotfiles);
+        Ok(info)
+    }
+
+    fn context_for(
+        &self,
+        fs: &mut FsGuard<'_>,
+        ino: u32,
+        parent: u32,
+        name: Vec<u8>,
+    ) -> winfsp::Result<FileContext> {
+        let inode = fs.read_inode(ino)?;
+        Ok(FileContext {
+            ino,
+            parent,
+            name,
+            is_dir: inode.is_dir(),
+            delete: AtomicBool::new(false),
+            deleted: AtomicBool::new(false),
+            dir_buffer: DirBuffer::new(),
+        })
+    }
+}
+
+impl FileSystemContext for Driver {
+    type FileContext = FileContext;
+
+    fn get_security_by_name(
+        &self,
+        file_name: &U16CStr,
+        _security_descriptor: Option<&mut [c_void]>,
+        _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
+    ) -> winfsp::Result<FileSecurity> {
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let components = map::path_to_components(file_name);
+        let ino = self.resolve_components(&mut fs, &components)?;
+        let name = components.last().cloned().unwrap_or_default();
+        let inode: Inode = fs.read_inode(ino)?;
+        Ok(FileSecurity {
+            reparse: false,
+            // No ACL support: a zero-sized descriptor makes WinFsp skip
+            // access checks, which matches what a Unix filesystem can offer.
+            sz_security_descriptor: 0,
+            attributes: map::attributes_for(&inode, &name, self.hide_dotfiles),
+        })
+    }
+
+    fn open(
+        &self,
+        file_name: &U16CStr,
+        _create_options: u32,
+        _granted_access: u32,
+        file_info: &mut OpenFileInfo,
+    ) -> winfsp::Result<Self::FileContext> {
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let components = map::path_to_components(file_name);
+        let ino = self.resolve_components(&mut fs, &components)?;
+        let name = components.last().cloned().unwrap_or_default();
+        let parent = if components.is_empty() {
+            ino
+        } else {
+            self.resolve_components(&mut fs, &components[..components.len() - 1])?
+        };
+        let inode = fs.read_inode(ino)?;
+        map::fill_file_info(file_info.as_mut(), &inode, ino, &name, self.hide_dotfiles);
+        self.context_for(&mut fs, ino, parent, name)
+    }
+
+    fn close(&self, _context: Self::FileContext) {}
+
+    fn create(
+        &self,
+        file_name: &U16CStr,
+        create_options: u32,
+        _granted_access: u32,
+        file_attributes: u32,
+        _security_descriptor: Option<&[c_void]>,
+        _allocation_size: u64,
+        extra_buffer: Option<&[u8]>,
+        extra_buffer_is_reparse_point: bool,
+        file_info: &mut OpenFileInfo,
+    ) -> winfsp::Result<Self::FileContext> {
+        if self.read_only {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let (parent, name) = self.split_parent(&mut fs, file_name)?;
+        let wanted = create_options & 0x0F;
+        let is_dir = create_options & FILE_DIRECTORY_FILE != 0;
+        let existing = fs.lookup(parent, &name)?;
+
+        let ino = match existing {
+            Some(ino) => {
+                if wanted == FILE_CREATE {
+                    return Err(nt(STATUS_OBJECT_NAME_COLLISION));
+                }
+                if wanted == FILE_OPEN || wanted == FILE_OPEN_IF {
+                    ino
+                } else {
+                    // Overwrite / supersede: truncate and reuse.
+                    let inode = fs.read_inode(ino)?;
+                    if inode.is_dir() {
+                        return Err(nt(STATUS_OBJECT_NAME_COLLISION));
+                    }
+                    fs.truncate(ino, 0)?;
+                    ino
+                }
+            }
+            None => {
+                if wanted == FILE_OPEN || wanted == FILE_OVERWRITE {
+                    return Err(nt(STATUS_OBJECT_NAME_NOT_FOUND));
+                }
+                if extra_buffer_is_reparse_point {
+                    let target = reparse_target(extra_buffer)?;
+                    fs.symlink(parent, &name, &target)?
+                } else if is_dir {
+                    fs.mkdir(parent, &name, 0o755)?
+                } else {
+                    let mode = if file_attributes & map::FILE_ATTRIBUTE_READONLY != 0 {
+                        0o444
+                    } else {
+                        0o644
+                    };
+                    fs.create_file(parent, &name, mode, self.uid, self.gid)?
+                }
+            }
+        };
+
+        // Applying READONLY/HIDDEN after creation keeps the mode consistent
+        // with what Explorer just asked for (Windows sends it on create).
+        if file_attributes & map::FILE_ATTRIBUTE_READONLY != 0 {
+            let mut inode = fs.read_inode(ino)?;
+            let mode = inode.mode() & !0o222;
+            inode.set_mode(mode);
+            fs.write_inode(ino, &mut inode)?;
+        }
+
+        let inode = fs.read_inode(ino)?;
+        map::fill_file_info(file_info.as_mut(), &inode, ino, &name, self.hide_dotfiles);
+        let ctx = self.context_for(&mut fs, ino, parent, name)?;
+        if create_options & FILE_DELETE_ON_CLOSE != 0 {
+            ctx.delete.store(true, Ordering::SeqCst);
+        }
+        Ok(ctx)
+    }
+
+    fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+        const FSP_CLEANUP_DELETE: u32 = 0x01;
+        if flags & FSP_CLEANUP_DELETE == 0 && !context.delete.load(Ordering::SeqCst) {
+            return;
+        }
+        if context.deleted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        if let Err(e) = fs.unlink(context.parent, &context.name, context.ino) {
+            tracing::warn!(
+                "cleanup: unlink {:?} failed: {e}",
+                String::from_utf8_lossy(&context.name)
+            );
+        }
+    }
+
+    fn flush(
+        &self,
+        context: Option<&Self::FileContext>,
+        file_info: &mut FileInfo,
+    ) -> winfsp::Result<()> {
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        fs.flush()?;
+        if let Some(ctx) = context {
+            let inode = fs.read_inode(ctx.ino)?;
+            map::fill_file_info(file_info, &inode, ctx.ino, &ctx.name, self.hide_dotfiles);
+        }
+        Ok(())
+    }
+
+    fn get_file_info(
+        &self,
+        context: &Self::FileContext,
+        file_info: &mut FileInfo,
+    ) -> winfsp::Result<()> {
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let inode = fs.read_inode(context.ino)?;
+        map::fill_file_info(
+            file_info,
+            &inode,
+            context.ino,
+            &context.name,
+            self.hide_dotfiles,
+        );
+        Ok(())
+    }
+
+    fn overwrite(
+        &self,
+        context: &Self::FileContext,
+        file_attributes: u32,
+        _replace_file_attributes: bool,
+        _allocation_size: u64,
+        _extra_buffer: Option<&[u8]>,
+        file_info: &mut FileInfo,
+    ) -> winfsp::Result<()> {
+        if self.read_only {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        fs.truncate(context.ino, 0)?;
+        let mut inode = fs.read_inode(context.ino)?;
+        let mode = map::mode_with_readonly(
+            inode.mode(),
+            file_attributes & map::FILE_ATTRIBUTE_READONLY != 0,
+        );
+        inode.set_mode(mode);
+        fs.write_inode(context.ino, &mut inode)?;
+        let inode = fs.read_inode(context.ino)?;
+        map::fill_file_info(
+            file_info,
+            &inode,
+            context.ino,
+            &context.name,
+            self.hide_dotfiles,
+        );
+        Ok(())
+    }
+
+    fn read_directory(
+        &self,
+        context: &Self::FileContext,
+        _pattern: Option<&U16CStr>,
+        marker: winfsp::filesystem::DirMarker,
+        buffer: &mut [u8],
+    ) -> winfsp::Result<u32> {
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        if marker.is_none() {
+            let entries: Vec<DirEntry> = fs.read_dir(context.ino)?;
+            let lock = context.dir_buffer.acquire(true, None)?;
+            for entry in entries {
+                let inode = match fs.read_inode(entry.ino) {
+                    Ok(i) => i,
+                    Err(_) => continue,
+                };
+                let mut info: DirInfo = DirInfo::new();
+                map::fill_file_info(
+                    info.file_info_mut(),
+                    &inode,
+                    entry.ino,
+                    &entry.name,
+                    self.hide_dotfiles,
+                );
+                let wide = U16CString::from_vec(map::name_from_ext4(&entry.name))
+                    .map_err(|_| nt(STATUS_INVALID_PARAMETER))?;
+                WideNameInfo::set_name_cstr(&mut info, &wide)?;
+                if let Err(e) = lock.write(&mut info) {
+                    tracing::warn!("read_directory: buffer write failed: {e:?}");
+                    break;
+                }
+            }
+        }
+        Ok(context.dir_buffer.read(marker, buffer))
+    }
+
+    /// WinFsp's contract: `file_name` is the *current* name and `new_file_name`
+    /// is the new one (see FSP_FILE_SYSTEM_INTERFACE::Rename).
+    fn rename(
+        &self,
+        _context: &Self::FileContext,
+        file_name: &U16CStr,
+        new_file_name: &U16CStr,
+        replace_if_exists: bool,
+    ) -> winfsp::Result<()> {
+        if self.read_only {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let (old_parent, old_name) = self.split_parent(&mut fs, file_name)?;
+        let (new_parent, new_name) = self.split_parent(&mut fs, new_file_name)?;
+        fs.rename(
+            old_parent,
+            &old_name,
+            new_parent,
+            &new_name,
+            replace_if_exists,
+        )?;
+        Ok(())
+    }
+
+    fn set_basic_info(
+        &self,
+        context: &Self::FileContext,
+        file_attributes: u32,
+        creation_time: u64,
+        last_access_time: u64,
+        last_write_time: u64,
+        last_change_time: u64,
+        file_info: &mut FileInfo,
+    ) -> winfsp::Result<()> {
+        if self.read_only {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut inode = fs.read_inode(context.ino)?;
+        if file_attributes != 0 {
+            let mode = map::mode_with_readonly(
+                inode.mode(),
+                file_attributes & map::FILE_ATTRIBUTE_READONLY != 0,
+            );
+            inode.set_mode(mode);
+        }
+        if last_access_time != 0 {
+            inode.set_atime(map::filetime_to_timestamp(last_access_time));
+        }
+        if last_write_time != 0 {
+            inode.set_mtime(map::filetime_to_timestamp(last_write_time));
+        }
+        if last_change_time != 0 {
+            inode.set_ctime(map::filetime_to_timestamp(last_change_time));
+        }
+        if creation_time != 0 {
+            inode.set_crtime(map::filetime_to_timestamp(creation_time));
+        }
+        fs.write_inode(context.ino, &mut inode)?;
+        let inode = fs.read_inode(context.ino)?;
+        map::fill_file_info(
+            file_info,
+            &inode,
+            context.ino,
+            &context.name,
+            self.hide_dotfiles,
+        );
+        Ok(())
+    }
+
+    fn set_delete(
+        &self,
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        delete_file: bool,
+    ) -> winfsp::Result<()> {
+        if delete_file && self.read_only {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        if delete_file && context.is_dir {
+            let mut fs = FsGuard::new(self.fs.lock().unwrap());
+            let children = fs.read_dir(context.ino)?;
+            if !children.is_empty() {
+                return Err(nt(STATUS_DIRECTORY_NOT_EMPTY));
+            }
+        }
+        context.delete.store(delete_file, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn set_file_size(
+        &self,
+        context: &Self::FileContext,
+        new_size: u64,
+        _set_allocation_size: bool,
+        file_info: &mut FileInfo,
+    ) -> winfsp::Result<()> {
+        if self.read_only {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        fs.truncate(context.ino, new_size)?;
+        let inode = fs.read_inode(context.ino)?;
+        map::fill_file_info(
+            file_info,
+            &inode,
+            context.ino,
+            &context.name,
+            self.hide_dotfiles,
+        );
+        Ok(())
+    }
+
+    fn read(
+        &self,
+        context: &Self::FileContext,
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> winfsp::Result<u32> {
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut file = fs.open_file(context.ino, false)?;
+        let n = file.read_at(offset, buffer).map_err(fsp_err)?;
+        Ok(n as u32)
+    }
+
+    fn write(
+        &self,
+        context: &Self::FileContext,
+        buffer: &[u8],
+        offset: u64,
+        write_to_eof: bool,
+        _constrained_io: bool,
+        file_info: &mut FileInfo,
+    ) -> winfsp::Result<u32> {
+        if self.read_only {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let offset = if write_to_eof {
+            fs.read_inode(context.ino)?.size()
+        } else {
+            offset
+        };
+        let mut file = fs.open_file(context.ino, true)?;
+        let n = file.write_at(offset, buffer).map_err(fsp_err)?;
+        drop(file);
+        let inode = fs.read_inode(context.ino)?;
+        map::fill_file_info(
+            file_info,
+            &inode,
+            context.ino,
+            &context.name,
+            self.hide_dotfiles,
+        );
+        Ok(n as u32)
+    }
+
+    fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> winfsp::Result<()> {
+        let fs = FsGuard::new(self.fs.lock().unwrap());
+        let (blocks, free, inodes, free_inodes) = fs.statfs();
+        let _ = (inodes, free_inodes);
+        let bs = fs.block_size() as u64;
+        out_volume_info.total_size = blocks.saturating_mul(bs);
+        out_volume_info.free_size = free.saturating_mul(bs);
+        out_volume_info.set_volume_label(&fs.superblock().volume_name);
+        Ok(())
+    }
+
+    fn get_reparse_point_by_name(
+        &self,
+        file_name: &U16CStr,
+        _is_directory: bool,
+        buffer: &mut [u8],
+    ) -> winfsp::Result<u64> {
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let components = map::path_to_components(file_name);
+        let ino = self.resolve_components(&mut fs, &components)?;
+        let target = fs.readlink(ino)?;
+        let data = map::symlink_reparse_buffer(&target);
+        if buffer.len() < data.len() {
+            return Err(nt(STATUS_BUFFER_TOO_SMALL));
+        }
+        buffer[..data.len()].copy_from_slice(&data);
+        Ok(data.len() as u64)
+    }
+
+    fn get_reparse_point(
+        &self,
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        buffer: &mut [u8],
+    ) -> winfsp::Result<u64> {
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let target = fs.readlink(context.ino)?;
+        let data = map::symlink_reparse_buffer(&target);
+        if buffer.len() < data.len() {
+            return Err(nt(STATUS_BUFFER_TOO_SMALL));
+        }
+        buffer[..data.len()].copy_from_slice(&data);
+        Ok(data.len() as u64)
+    }
+
+    fn set_reparse_point(
+        &self,
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        buffer: &[u8],
+    ) -> winfsp::Result<()> {
+        if self.read_only {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        let target = reparse_target(Some(buffer))?;
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        // Replace the placeholder regular file with a symlink.
+        let _ = fs.unlink(context.parent, &context.name, context.ino);
+        fs.symlink(context.parent, &context.name, &target)?;
+        Ok(())
+    }
+
+    fn delete_reparse_point(
+        &self,
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        _buffer: &[u8],
+    ) -> winfsp::Result<()> {
+        if self.read_only {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        fs.unlink(context.parent, &context.name, context.ino)?;
+        Ok(())
+    }
+}
+
+/// Extract the substitute name from a `REPARSE_DATA_BUFFER` symlink.
+fn reparse_target(buffer: Option<&[u8]>) -> winfsp::Result<Vec<u8>> {
+    let buf = buffer.ok_or_else(|| nt(STATUS_INVALID_PARAMETER))?;
+    if buf.len() < 8 + 12 {
+        return Err(nt(STATUS_INVALID_PARAMETER));
+    }
+    let tag = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+    if tag != map::IO_REPARSE_TAG_SYMLINK {
+        return Err(nt(STATUS_NOT_SUPPORTED));
+    }
+    let sub_off = u16::from_le_bytes(buf[8..10].try_into().unwrap()) as usize;
+    let sub_len = u16::from_le_bytes(buf[10..12].try_into().unwrap()) as usize;
+    let path_base = 8 + 12;
+    let start = path_base + sub_off;
+    let end = start + sub_len;
+    if end > buf.len() {
+        return Err(nt(STATUS_INVALID_PARAMETER));
+    }
+    let units: Vec<u16> = buf[start..end]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let wide = U16CString::from_vec(units).map_err(|_| nt(STATUS_INVALID_PARAMETER))?;
+    Ok(map::name_to_ext4(&wide))
+}

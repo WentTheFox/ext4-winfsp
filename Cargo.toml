@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/ext2fs-sys", "crates/ext4fs", "crates/ext4-winfsp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "GPL-3.0-only"
+repository = "https://github.com/WentTheFox/ext4-winfsp"
+
+[workspace.dependencies]
+ext2fs-sys = { path = "crates/ext2fs-sys" }
+ext4fs = { path = "crates/ext4fs" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
