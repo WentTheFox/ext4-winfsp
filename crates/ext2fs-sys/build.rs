@@ -183,7 +183,7 @@ fn main() {
     // putting patched copies next to them shadows the vendor versions.
     for (dir, name) in [("e2fsck", "jfs_user.h"), ("debugfs", "journal.h")] {
         let src = vendor.join(dir).join(name);
-        let mut data = fs::read(&src).unwrap();
+        let mut data = normalize_newlines(&fs::read(&src).unwrap());
         for (from, to) in SOURCE_PATCHES {
             data = replace_bytes(&data, from.as_bytes(), to.as_bytes());
         }
@@ -286,17 +286,44 @@ fn main() {
 /// Copy `src` into `out_dir`, applying [`SOURCE_PATCHES`], and return the copy.
 /// Copying also keeps the vendor tree (a git submodule) read-only.
 fn patch_source(src: &Path, out_dir: &Path) -> PathBuf {
-    let mut patched = fs::read(src).unwrap_or_else(|e| {
+    let mut patched = normalize_newlines(&fs::read(src).unwrap_or_else(|e| {
         panic!("cannot read {}: {e}", src.display());
-    });
+    }));
     for (from, to) in SOURCE_PATCHES {
         patched = replace_bytes(&patched, from.as_bytes(), to.as_bytes());
+    }
+    // The external-journal branch is patched out because this build has no
+    // libblkid.  Fail loudly if the pattern ever stops matching (it is
+    // multi-line, so a CRLF checkout used to slip through and only fail later
+    // in cl.exe).
+    if src.file_name().and_then(|n| n.to_str()) == Some("journal.c") {
+        assert!(
+            !String::from_utf8_lossy(&patched).contains("blkid_cache"),
+            "the external-journal patch no longer applies to {}",
+            src.display()
+        );
     }
     let dst = out_dir.join(src.file_name().unwrap());
     fs::write(&dst, patched).unwrap_or_else(|e| {
         panic!("cannot write {}: {e}", dst.display());
     });
     dst
+}
+
+/// Rewrite CRLF to LF.  Submodules are checked out with the runner's
+/// `core.autocrlf`, and several patches are multi-line literals.
+fn normalize_newlines(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] == b'\r' && data.get(i + 1) == Some(&b'\n') {
+            i += 1;
+            continue;
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    out
 }
 
 fn replace_bytes(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
