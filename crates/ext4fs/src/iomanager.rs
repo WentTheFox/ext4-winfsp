@@ -284,6 +284,10 @@ unsafe extern "C" fn io_cache_readahead(
 }
 
 /// libext2fs block size for a mount, read back from the open filesystem.
-pub fn block_size(fs: sys::ext2_filsys) -> u32 {
-    unsafe { (*fs).blocksize }
+///
+/// # Safety
+///
+/// `fs` must be a filesystem handle returned by libext2fs that is still open.
+pub unsafe fn block_size(fs: sys::ext2_filsys) -> u32 {
+    (*fs).blocksize
 }

@@ -10,6 +10,7 @@
     non_upper_case_globals,
     dead_code,
     clippy::all,
+    unnecessary_transmutes,
     improper_ctypes,
     improper_ctypes_definitions,
     suspicious_runtime_symbol_definitions

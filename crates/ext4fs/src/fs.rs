@@ -173,7 +173,7 @@ impl Fs {
             return Err(Error::from_errcode(ec));
         }
 
-        let blocksize = iomanager::block_size(raw);
+        let blocksize = unsafe { iomanager::block_size(raw) };
         let inode_size = unsafe { (*raw).super_.as_ref().map(|s| s.s_inode_size as u32) }
             .unwrap_or(128)
             .max(128);
@@ -719,6 +719,7 @@ impl Fs {
     }
 
     /// Update mode/uid/gid/timestamps in one read-modify-write.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_attributes(
         &mut self,
         ino: u32,

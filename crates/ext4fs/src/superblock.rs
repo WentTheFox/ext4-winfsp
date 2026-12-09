@@ -117,7 +117,6 @@ impl Superblock {
             uuid,
             volume_name: c_string(&buf[0x78..0x88]),
             last_mounted: c_string(&buf[0x88..0xC8]),
-            ..Default::default()
         };
         if sb.feature_incompat & INCOMPAT_64BIT != 0 {
             let hi = le32(buf, 0x150);

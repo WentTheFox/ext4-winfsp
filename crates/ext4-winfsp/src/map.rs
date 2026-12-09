@@ -33,7 +33,7 @@ pub fn name_from_ext4(name: &[u8]) -> Vec<u16> {
             Ok(s) => {
                 for ch in s.chars() {
                     let cp = ch as u32;
-                    if cp >= PUA_BASE && cp <= PUA_BASE + 0xFF {
+                    if (PUA_BASE..=PUA_BASE + 0xFF).contains(&cp) {
                         // Keep the escape range unambiguous by mapping a real
                         // private-use character through as itself only if it
                         // came from a valid UTF-8 name; the driver prefers
@@ -127,7 +127,7 @@ pub fn path_to_components(path: &U16CStr) -> Vec<Vec<u8>> {
             continue;
         }
         let name = U16CStr::from_slice_truncate(part).unwrap_or_default();
-        out.push(name_to_ext4(&name));
+        out.push(name_to_ext4(name));
     }
     out
 }
@@ -156,7 +156,6 @@ pub const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
 pub const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
 pub const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
-pub const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 

@@ -132,7 +132,6 @@ fn main() {
         .join("..")
         .join("vendor")
         .join("e2fsprogs");
-    let vendor = vendor;
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=shim");
@@ -155,13 +154,13 @@ fn main() {
     let mut build = cc::Build::new();
     build
         .include(&patched)
-        .include(&manifest_dir.join("generated"))
+        .include(manifest_dir.join("generated"))
         .include(manifest_dir.join("generated").join("ext2fs"))
         .include(&headers)
         .include(headers.join("ext2fs"))
         .include(headers.join("et"))
-        .include(&manifest_dir.join("include"))
-        .include(&manifest_dir.join("shim"))
+        .include(manifest_dir.join("include"))
+        .include(manifest_dir.join("shim"))
         .include(vendor.join("lib"))
         .include(vendor.join("lib").join("ext2fs"))
         .include(vendor.join("lib").join("et"))
@@ -173,7 +172,7 @@ fn main() {
         .warnings(false)
         .extra_warnings(false)
         .flag_if_supported("/std:c17")
-        .flag(&format!(
+        .flag(format!(
             "/FI{}",
             crate_dir.join("include").join("config.h").display()
         ))

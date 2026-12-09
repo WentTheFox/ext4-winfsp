@@ -125,7 +125,7 @@ fn parse_gpt(backend: &mut dyn Backend) -> Result<Vec<Partition>> {
     let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap());
     let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
     let num_entries = num_entries.min(256) as usize;
-    if entry_size < 128 || entry_size > 4096 {
+    if !(128..=4096).contains(&entry_size) {
         return Err(Error::Invalid("bad GPT entry size".into()));
     }
     let total = num_entries * entry_size;

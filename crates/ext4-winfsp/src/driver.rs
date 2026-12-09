@@ -195,7 +195,7 @@ impl Driver {
         components: &[Vec<u8>],
     ) -> winfsp::Result<u32> {
         let refs: Vec<&[u8]> = components.iter().map(|v| v.as_slice()).collect();
-        fs.resolve(&refs).map_err(Into::into)
+        fs.resolve(&refs)
     }
 
     /// Split `\a\b\c` into the parent inode and the final component.
@@ -210,18 +210,6 @@ impl Driver {
         }
         let parent = self.resolve_components(fs, &components)?;
         Ok((parent, name))
-    }
-
-    fn make_file_info(
-        &self,
-        fs: &mut FsGuard<'_>,
-        ino: u32,
-        name: &[u8],
-    ) -> winfsp::Result<FileInfo> {
-        let inode = fs.read_inode(ino)?;
-        let mut info = FileInfo::default();
-        map::fill_file_info(&mut info, &inode, ino, name, self.hide_dotfiles);
-        Ok(info)
     }
 
     fn context_for(

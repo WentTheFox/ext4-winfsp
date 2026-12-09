@@ -63,10 +63,19 @@ impl Inode {
         self.data.as_mut_ptr().cast()
     }
 
+    /// # Safety
+    ///
+    /// The caller must ensure the backing bytes are at least
+    /// `size_of::<sys::ext2_inode>()` long and correctly aligned; both hold
+    /// because the buffer comes from libext2fs's own inode read path.
     pub unsafe fn raw(&self) -> &sys::ext2_inode {
         &*self.data.as_ptr().cast()
     }
 
+    /// # Safety
+    ///
+    /// Same requirements as [`Inode::raw`]. In addition, no other reference
+    /// into the buffer may be live while the returned reference is used.
     pub unsafe fn raw_mut(&mut self) -> &mut sys::ext2_inode {
         &mut *self.data.as_mut_ptr().cast()
     }
