@@ -211,7 +211,9 @@ impl Fs {
             (*sb).s_mtime = now.secs as u32;
             self.mark_super_dirty();
         }
-        let _ = unsafe { sys::ext2fs_flush(self.raw) };
+        if let Err(e) = check(unsafe { sys::ext2fs_flush(self.raw) }) {
+            tracing::warn!("failed to mark the filesystem dirty: {e}");
+        }
         self.marked_dirty = true;
     }
 
@@ -776,7 +778,9 @@ impl Drop for Fs {
                     (*sb).s_wtime = Timestamp::now().secs as u32;
                 }
                 self.mark_super_dirty();
-                let _ = sys::ext2fs_flush(self.raw);
+                if let Err(e) = check(sys::ext2fs_flush(self.raw)) {
+                    tracing::warn!("failed to mark the filesystem clean: {e}");
+                }
             }
         }
         unsafe {

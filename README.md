@@ -15,7 +15,7 @@ ext4win mount disk.img X:             # read/write drive letter
 ext4win mount disk.img X: --ro        # read-only
 ext4win mount \\.\G: X:               # a volume/partition handle (no admin needed)
 ext4win mount --disk 1 --partition 2 Y:
-ext4win unmount 12345                 # stop a mount (Ctrl+C works too)
+ext4win unmount                       # stop the running mount (Ctrl+C works too)
 ```
 
 ## Status
@@ -53,7 +53,9 @@ cargo build --release
 
 The WinFsp Rust bindings normally run clang at build time. This project enables
 `winfsp-sys`'s committed bindings instead, so **libclang is not required**; the
-link arguments are emitted by `crates/ext4-winfsp/build.rs`.
+link arguments are emitted by `crates/ext4-winfsp/build.rs`. The build also
+copies `winfsp-x64.dll` next to the binary: the import is delay-loaded and
+WinFsp's `bin` directory is not always on `PATH`.
 
 To mount, the WinFsp **driver** must be installed (the MSI installs it; it needs
 administrator rights). `ext4win` only links against `winfsp-x64.dll` and talks to
@@ -95,6 +97,33 @@ the installed driver.
   * all filesystem operations are serialized through one mutex, because
     libext2fs is not thread-safe.
 
+## As a fixed drive letter
+
+Windows assigns the partition's own drive letter to the *raw* volume, and an
+ext4 filesystem cannot be mounted on a letter that is already taken. To make
+the ext4 filesystem itself appear as `G:` (clickable in Explorer, like a system
+drive), free the letter once, from an elevated prompt:
+
+```powershell
+Set-Partition -DiskNumber 3 -PartitionNumber 1 -NoDefaultDriveLetter $true
+Remove-PartitionAccessPath -DiskNumber 3 -PartitionNumber 1 -AccessPath 'G:\'
+```
+
+`diskpart` equivalent: `gpt attributes=0x8000000000000000` then
+`remove letter=G`. The GPT attribute stops Windows from taking the letter back
+when the stick is replugged. The partition keeps its volume GUID access path,
+and `ext4win` can open it even though Windows cannot mount the filesystem (it
+falls back to the raw `\Device\HarddiskVolumeN` object:
+
+```powershell
+$vol = (Get-Partition -DiskNumber 3 -PartitionNumber 1).AccessPaths[0]
+ext4win mount $vol G:
+```
+
+For a logon mount, put a hidden launcher in `shell:startup` that resolves the
+volume by disk serial and runs the command above; `ext4win unmount` (no
+arguments) stops it again.
+
 ## Limitations (v1)
 
 * **No transaction/journal writes.** Metadata is written in place; a crash can
@@ -114,10 +143,11 @@ the installed driver.
   volume handle (`\\.\G:`), which Windows lets the interactive user open
   without elevation; the driver then does read-modify-write for the unaligned
   metadata writes raw volumes reject.
-* `ext4win unmount <pid>` stops a mount through a named event (the pid is
-  printed by `mount`); Ctrl+C also stops it. Both flush everything and mark the
-  volume clean. If the process is killed instead, the volume stays marked dirty
-  and the next read/write mount requires `e2fsck` first.
+* `ext4win unmount` (or `unmount <pid>`) stops a mount through a named event;
+  Ctrl+C also stops it. Both flush everything and mark the volume clean. If the
+  process is killed instead, the volume stays marked dirty and the next
+  read/write mount requires `e2fsck` first. **Unmount before unplugging a USB
+  drive**: pulling a mounted filesystem is treated as a crash.
 * Performance is modest: one serialized dispatcher thread and no block cache.
 
 ## Tests

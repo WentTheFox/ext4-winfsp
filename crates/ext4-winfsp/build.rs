@@ -35,24 +35,29 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib=delayimp");
     println!("cargo:rustc-link-arg=/DELAYLOAD:winfsp-x64.dll");
 
-    // For a developer run without WinFsp installed, put the DLL next to the
-    // test binary so the delay-load resolver can find it.
-    if env::var_os("WINFSP_COPY_DLL").is_some() {
-        let dll = sdk
-            .join("SxS")
+    // Put the WinFsp DLL next to the binary.  The import is delay-loaded and
+    // WinFsp's bin directory is not necessarily on PATH, so without this the
+    // mount process dies at the first WinFsp call.  The extracted-MSI SDK has
+    // it under SxS\DYNAMIC\bin, an installed WinFsp under bin.
+    for dll in [
+        sdk.join("SxS")
             .join("DYNAMIC")
             .join("bin")
-            .join("winfsp-x64.dll");
+            .join("winfsp-x64.dll"),
+        sdk.join("bin").join("winfsp-x64.dll"),
+    ] {
         if dll.exists() {
             if let Ok(out_dir) = env::var("OUT_DIR") {
+                let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".into());
                 let profile_dir = PathBuf::from(out_dir)
                     .ancestors()
-                    .nth(3)
+                    .find(|p| p.file_name().is_some_and(|n| n == profile.as_str()))
                     .map(Path::to_path_buf);
                 if let Some(profile_dir) = profile_dir {
                     let _ = std::fs::copy(&dll, profile_dir.join("winfsp-x64.dll"));
                 }
             }
+            break;
         }
     }
 }

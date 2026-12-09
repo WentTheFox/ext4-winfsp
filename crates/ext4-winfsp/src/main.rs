@@ -61,8 +61,8 @@ enum Command {
     },
     /// Stop a mounted filesystem cleanly (flushes and marks it clean).
     Unmount {
-        /// Process id printed by `ext4win mount`.
-        pid: u32,
+        /// Process id printed by `ext4win mount`; omit if only one is running.
+        pid: Option<u32>,
     },
 }
 
@@ -325,6 +325,7 @@ fn cmd_mount(
     uid: u32,
     gid: u32,
 ) -> Result<()> {
+    ensure_winfsp_dll()?;
     let backend = source.open(!read_only)?;
     let fs = Fs::open(
         backend,
@@ -443,7 +444,7 @@ fn create_stop_event() -> Option<windows_sys::Win32::Foundation::HANDLE> {
     (!handle.is_null()).then_some(handle)
 }
 
-fn cmd_unmount(pid: u32) -> Result<()> {
+fn cmd_unmount(pid: Option<u32>) -> Result<()> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
         OpenEventW, OpenProcess, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
@@ -452,6 +453,15 @@ fn cmd_unmount(pid: u32) -> Result<()> {
     // PROCESS_ACCESS_RIGHTS has no named SYNCHRONIZE constant in windows-sys;
     // the value is shared with file access rights.
     const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    let pid = match pid {
+        Some(pid) => pid,
+        None => match running_mounts().as_slice() {
+            [] => bail!("no mounted ext4win process found"),
+            [pid] => *pid,
+            pids => bail!("several mounts are running ({pids:?}); pass one of the pids"),
+        },
+    };
 
     let name = wide_name(&stop_event_name(pid));
     let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
@@ -471,6 +481,63 @@ fn cmd_unmount(pid: u32) -> Result<()> {
         }
     }
     println!("unmounted pid {pid}");
+    Ok(())
+}
+
+/// Pids of running `ext4win.exe` processes that have a stop event.
+///
+/// The event name is derived from the pid and exists only while that process
+/// has a mounted filesystem, which keeps this from picking up short-lived
+/// `info`/`list` invocations.
+fn running_mounts() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenEventW, EVENT_MODIFY_STATE};
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    let mut pids = Vec::new();
+    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+    while ok != 0 {
+        let exe = String::from_utf16_lossy(&entry.szExeFile);
+        let exe = exe.trim_end_matches('\0');
+        if exe.eq_ignore_ascii_case("ext4win.exe") && entry.th32ProcessID != std::process::id() {
+            let name = wide_name(&stop_event_name(entry.th32ProcessID));
+            let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+            if !event.is_null() {
+                unsafe { CloseHandle(event) };
+                pids.push(entry.th32ProcessID);
+            }
+        }
+        ok = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    unsafe { CloseHandle(snapshot) };
+    pids
+}
+
+/// Load the delay-loaded WinFsp DLL before touching the filesystem.
+///
+/// Without this, a missing DLL aborts the process at the first WinFsp call
+/// after the volume was already marked dirty, so the next mount would demand
+/// `e2fsck`.
+fn ensure_winfsp_dll() -> Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+    let name = widestring::U16CString::from_str("winfsp-x64.dll")
+        .map_err(|_| anyhow::anyhow!("invalid DLL name"))?;
+    let handle = unsafe { LoadLibraryW(name.as_ptr()) };
+    if handle.is_null() {
+        bail!("cannot load winfsp-x64.dll; install WinFsp or put the DLL next to ext4win.exe");
+    }
     Ok(())
 }
 

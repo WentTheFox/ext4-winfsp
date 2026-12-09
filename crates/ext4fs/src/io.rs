@@ -63,10 +63,22 @@ pub struct FileBackend {
 
 impl FileBackend {
     pub fn open(path: impl AsRef<Path>, read_only: bool) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(!read_only)
-            .open(path.as_ref())?;
+        let path = path.as_ref();
+        match Self::open_path(path, read_only) {
+            // A volume GUID path goes through the mount manager, which refuses
+            // to open a volume whose filesystem it does not recognize (an ext4
+            // volume without a drive letter).  The underlying device object is
+            // still accessible, so open that instead.
+            Err(e) if e.raw_os_error() == Some(ERROR_UNRECOGNIZED_VOLUME) => {
+                let raw = resolve_volume_device(path).ok_or(e)?;
+                Self::open_path(Path::new(&raw), read_only)
+            }
+            other => other,
+        }
+    }
+
+    fn open_path(path: &Path, read_only: bool) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).write(!read_only).open(path)?;
         let (size, alignment) = size_and_alignment(&file)?;
         Ok(Self {
             file,
@@ -75,6 +87,39 @@ impl FileBackend {
             alignment,
         })
     }
+}
+
+const ERROR_UNRECOGNIZED_VOLUME: i32 = 1005;
+
+/// Translate `\\?\Volume{GUID}\` into `\\.\GLOBALROOT\Device\HarddiskVolumeN`.
+#[cfg(windows)]
+fn resolve_volume_device(path: &Path) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryDosDeviceW(name: *const u16, target: *mut u16, max: u32) -> u32;
+    }
+
+    let text = path.to_string_lossy();
+    let text = text.trim_end_matches('\\');
+    let start = text.find("Volume{")?;
+    let guid = &text[start..];
+    if !guid.ends_with('}') {
+        return None;
+    }
+    let name: Vec<u16> = guid.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buffer = vec![0u16; 1024];
+    let len = unsafe { QueryDosDeviceW(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+    let target = String::from_utf16_lossy(&buffer[..len as usize]);
+    let target = target.trim_end_matches('\0');
+    Some(format!(r"\\.\GLOBALROOT{target}"))
+}
+
+#[cfg(not(windows))]
+fn resolve_volume_device(_path: &Path) -> Option<String> {
+    None
 }
 
 /// Size and I/O alignment of an open file or device.
