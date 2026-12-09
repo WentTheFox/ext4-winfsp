@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # The Chocolatey package installs the MSI with INSTALLLEVEL=1000, which
+      # includes the Developer component (headers and winfsp-x64.lib). The
+      # build script finds the SDK through the registry or Program Files.
+      - name: Install WinFsp
+        run: choco install winfsp --yes --no-progress
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # The image-based read/write tests skip themselves when
+      # tests/images/generated is absent (it is generated with mke2fs in WSL).
+      - name: Test
+        run: cargo test --workspace
