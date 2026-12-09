@@ -94,7 +94,12 @@ fn fsck_repair(path: &Path) -> bool {
     fsck_with(path, "-fy", true)
 }
 
+/// `wsl.exe` sometimes fails when several instances are started at once, and
+/// every test in this file shells out to `e2fsck`, so serialise them.
+static WSL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn fsck_with(path: &Path, flag: &str, may_repair: bool) -> bool {
+    let _guard = WSL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let output = Command::new("wsl")
         .args(["e2fsck", flag, &wsl_path(path)])
         .output();

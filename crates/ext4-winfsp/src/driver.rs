@@ -403,12 +403,15 @@ impl FileSystemContext for Driver {
         let mut fs = FsGuard::new(self.fs.lock().unwrap());
         fs.truncate(context.ino, 0)?;
         let mut inode = fs.read_inode(context.ino)?;
-        let mode = map::mode_with_readonly(
-            inode.mode(),
-            file_attributes & map::FILE_ATTRIBUTE_READONLY != 0,
-        );
-        inode.set_mode(mode);
-        fs.write_inode(context.ino, &mut inode)?;
+        // `0xFFFF_FFFF` (INVALID_FILE_ATTRIBUTES) means "do not change them".
+        if file_attributes != u32::MAX {
+            let mode = map::mode_with_readonly(
+                inode.mode(),
+                file_attributes & map::FILE_ATTRIBUTE_READONLY != 0,
+            );
+            inode.set_mode(mode);
+            fs.write_inode(context.ino, &mut inode)?;
+        }
         let inode = fs.read_inode(context.ino)?;
         map::fill_file_info(
             file_info,
@@ -496,7 +499,24 @@ impl FileSystemContext for Driver {
         }
         let mut fs = FsGuard::new(self.fs.lock().unwrap());
         let mut inode = fs.read_inode(context.ino)?;
-        if file_attributes != 0 {
+        // WinFsp sends `0xFFFF_FFFF` (INVALID_FILE_ATTRIBUTES) when the
+        // attributes are untouched, and 0 for "no attributes" (FILE_ATTRIBUTE_NORMAL
+        // is normalised away).  Both used to be mishandled: 0 skipped the update
+        // so a read-only file stayed read-only, and 0xFFFF_FFFF looked like a
+        // full mask including READONLY, which turned every `Copy-Item`
+        // destination read-only.
+        if file_attributes != u32::MAX {
+            let mode = map::mode_with_readonly(
+                inode.mode(),
+                file_attributes & map::FILE_ATTRIBUTE_READONLY != 0,
+            );
+            inode.set_mode(mode);
+        }
+        // `0xFFFF_FFFF` (INVALID_FILE_ATTRIBUTES) means "do not change them";
+        // WinFsp passes it for every SetBasicInformation call that only updates
+        // timestamps.  Treating it as a real mask used to strip the write bits,
+        // which made every `Copy-Item` destination read-only.
+        if file_attributes != 0 && file_attributes != u32::MAX {
             let mode = map::mode_with_readonly(
                 inode.mode(),
                 file_attributes & map::FILE_ATTRIBUTE_READONLY != 0,

@@ -13,6 +13,7 @@ ext4win list                          # find ext4 partitions on physical disks
 ext4win info disk.img                 # superblock, features, mount verdict
 ext4win mount disk.img X:             # read/write drive letter
 ext4win mount disk.img X: --ro        # read-only
+ext4win mount disk.img X: --partition 2   # a partition inside a full-disk image
 ext4win mount \\.\G: X:               # a volume/partition handle (no admin needed)
 ext4win mount --disk 1 --partition 2 Y:
 ext4win unmount                       # stop the running mount (Ctrl+C works too)

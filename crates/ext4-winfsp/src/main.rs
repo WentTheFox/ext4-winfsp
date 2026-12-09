@@ -75,8 +75,8 @@ struct SourceArgs {
     #[arg(long, conflicts_with = "image", value_name = "N")]
     disk: Option<u32>,
 
-    /// Partition number on the disk.
-    #[arg(long, requires = "disk", value_name = "P")]
+    /// Partition number on the disk (or inside an image).
+    #[arg(long, value_name = "P")]
     partition: Option<u32>,
 }
 
@@ -93,10 +93,29 @@ impl SourceArgs {
     fn open(&self, write: bool) -> Result<Box<dyn Backend>> {
         self.validate()?;
         if let Some(image) = &self.image {
-            return Ok(Box::new(
-                FileBackend::open(image, !write)
-                    .with_context(|| format!("cannot open {}", image.display()))?,
-            ));
+            let file = FileBackend::open(image, !write)
+                .with_context(|| format!("cannot open {}", image.display()))?;
+            // A full-disk image needs the partition table parsed exactly like a
+            // real disk, so the filesystem can be mounted straight out of a
+            // backup.
+            let Some(partition) = self.partition else {
+                return Ok(Box::new(file));
+            };
+            let mut table = file;
+            let (kind, parts) = ext4fs::parttab::parse(&mut table).with_context(|| {
+                format!("cannot read the partition table of {}", image.display())
+            })?;
+            let part = parts
+                .iter()
+                .find(|p| p.number == partition)
+                .with_context(|| {
+                    format!(
+                        "{} has no partition {partition} ({kind:?})",
+                        image.display()
+                    )
+                })?;
+            let (offset, size) = (part.offset, part.size);
+            return Ok(Box::new(SliceBackend::new(Box::new(table), offset, size)));
         }
         let disk = self.disk.unwrap();
         let device = format!(r"\\.\PhysicalDrive{disk}");
@@ -120,7 +139,10 @@ impl SourceArgs {
 
     fn describe(&self) -> String {
         if let Some(image) = &self.image {
-            image.display().to_string()
+            match self.partition {
+                Some(p) => format!("{} partition {p}", image.display()),
+                None => image.display().to_string(),
+            }
         } else {
             format!(
                 r"\\.\PhysicalDrive{} partition {}",
