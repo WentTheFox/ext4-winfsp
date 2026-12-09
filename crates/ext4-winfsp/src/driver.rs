@@ -14,10 +14,6 @@ use winfsp::FspError;
 
 use crate::map;
 
-const FILE_OPEN: u32 = 1;
-const FILE_CREATE: u32 = 2;
-const FILE_OPEN_IF: u32 = 3;
-const FILE_OVERWRITE: u32 = 4;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 
@@ -295,45 +291,28 @@ impl FileSystemContext for Driver {
         }
         let mut fs = FsGuard::new(self.fs.lock().unwrap());
         let (parent, name) = self.split_parent(&mut fs, file_name)?;
-        let wanted = create_options & 0x0F;
+        // WinFsp's FSD resolves an existing name with `Open`; `Create` is only
+        // sent for a name that does not exist.  Treat a hit here as a lost
+        // race rather than guessing an open/overwrite disposition from
+        // `create_options` (those bits are CreateOptions flags, not a
+        // disposition).
+        if fs.lookup(parent, &name)?.is_some() {
+            return Err(nt(STATUS_OBJECT_NAME_COLLISION));
+        }
         let is_dir = create_options & FILE_DIRECTORY_FILE != 0;
-        let existing = fs.lookup(parent, &name)?;
 
-        let ino = match existing {
-            Some(ino) => {
-                if wanted == FILE_CREATE {
-                    return Err(nt(STATUS_OBJECT_NAME_COLLISION));
-                }
-                if wanted == FILE_OPEN || wanted == FILE_OPEN_IF {
-                    ino
-                } else {
-                    // Overwrite / supersede: truncate and reuse.
-                    let inode = fs.read_inode(ino)?;
-                    if inode.is_dir() {
-                        return Err(nt(STATUS_OBJECT_NAME_COLLISION));
-                    }
-                    fs.truncate(ino, 0)?;
-                    ino
-                }
-            }
-            None => {
-                if wanted == FILE_OPEN || wanted == FILE_OVERWRITE {
-                    return Err(nt(STATUS_OBJECT_NAME_NOT_FOUND));
-                }
-                if extra_buffer_is_reparse_point {
-                    let target = reparse_target(extra_buffer)?;
-                    fs.symlink(parent, &name, &target)?
-                } else if is_dir {
-                    fs.mkdir(parent, &name, 0o755)?
-                } else {
-                    let mode = if file_attributes & map::FILE_ATTRIBUTE_READONLY != 0 {
-                        0o444
-                    } else {
-                        0o644
-                    };
-                    fs.create_file(parent, &name, mode, self.uid, self.gid)?
-                }
-            }
+        let ino = if extra_buffer_is_reparse_point {
+            let target = reparse_target(extra_buffer)?;
+            fs.symlink(parent, &name, &target)?
+        } else if is_dir {
+            fs.mkdir(parent, &name, 0o755)?
+        } else {
+            let mode = if file_attributes & map::FILE_ATTRIBUTE_READONLY != 0 {
+                0o444
+            } else {
+                0o644
+            };
+            fs.create_file(parent, &name, mode, self.uid, self.gid)?
         };
 
         // Applying READONLY/HIDDEN after creation keeps the mode consistent
@@ -729,4 +708,70 @@ fn reparse_target(buffer: Option<&[u8]>) -> winfsp::Result<Vec<u8>> {
         .collect();
     let wide = U16CString::from_vec(units).map_err(|_| nt(STATUS_INVALID_PARAMETER))?;
     Ok(map::name_to_ext4(&wide))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn image() -> Option<PathBuf> {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("tests")
+            .join("images")
+            .join("generated")
+            .join("default.img");
+        p.exists().then_some(p)
+    }
+
+    fn driver_on_copy() -> Option<(tempfile::TempDir, Driver)> {
+        let src = image()?;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("driver.img");
+        std::fs::copy(&src, &path).unwrap();
+        let backend = ext4fs::FileBackend::open(&path, false).unwrap();
+        let fs = Fs::open(
+            Box::new(backend),
+            ext4fs::MountOptions {
+                read_only: false,
+                force: false,
+            },
+        )
+        .unwrap();
+        Some((dir, Driver::new(fs, false, 0, 0)))
+    }
+
+    fn create(
+        driver: &Driver,
+        path: &str,
+        options: u32,
+        attributes: u32,
+    ) -> winfsp::Result<FileContext> {
+        let name = U16CString::from_str(path).unwrap();
+        // OpenFileInfo has no public constructor; the driver only writes the
+        // embedded FileInfo and a null normalized name is valid.
+        let mut info: OpenFileInfo = unsafe { std::mem::zeroed() };
+        driver.create(
+            &name, options, 0, attributes, None, 0, None, false, &mut info,
+        )
+    }
+
+    #[test]
+    fn create_directory_at_root() {
+        let Some((_dir, driver)) = driver_on_copy() else {
+            return;
+        };
+        create(&driver, "\\ext4win-test", FILE_DIRECTORY_FILE, 0)
+            .expect("create directory at root");
+    }
+
+    #[test]
+    fn create_file_at_root() {
+        let Some((_dir, driver)) = driver_on_copy() else {
+            return;
+        };
+        create(&driver, "\\hello.txt", 0, 0).expect("create file at root");
+    }
 }

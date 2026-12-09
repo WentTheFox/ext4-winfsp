@@ -212,9 +212,11 @@ dependencies = [
  "clap",
  "ext2fs-sys",
  "ext4fs",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
  "widestring",
+ "windows-sys 0.59.0",
  "winfsp",
  "winfsp-sys",
 ]

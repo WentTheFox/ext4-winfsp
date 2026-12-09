@@ -86,7 +86,14 @@ pub fn name_from_ext4(name: &[u8]) -> Vec<u16> {
 
 /// Convert a WinFsp name back into ext4 bytes.
 pub fn name_to_ext4(wide: &U16CStr) -> Vec<u8> {
-    let units = wide.as_slice();
+    units_to_ext4(wide.as_slice())
+}
+
+/// Convert a UTF-16 code unit slice (without a NUL terminator) to ext4 bytes.
+///
+/// WinFsp path components are plain slices, not C strings, so this is the
+/// function the path walker uses.
+fn units_to_ext4(units: &[u16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(units.len());
     let mut i = 0;
     while i < units.len() {
@@ -126,8 +133,7 @@ pub fn path_to_components(path: &U16CStr) -> Vec<Vec<u8>> {
         if part.is_empty() {
             continue;
         }
-        let name = U16CStr::from_slice_truncate(part).unwrap_or_default();
-        out.push(name_to_ext4(name));
+        out.push(units_to_ext4(part));
     }
     out
 }
@@ -345,5 +351,24 @@ mod tests {
         let len = u16::from_le_bytes([buf[10], buf[11]]) as usize;
         assert_eq!(len, "target/file".len() * 2);
         assert_eq!(off, 0);
+    }
+
+    #[test]
+    fn path_components_roundtrip() {
+        let p = U16CString::from_str("\\ext4win-test").unwrap();
+        assert_eq!(
+            path_to_components(p.as_ucstr()),
+            vec![b"ext4win-test".to_vec()]
+        );
+        let nested = U16CString::from_str("\\a\\bc\\d e").unwrap();
+        assert_eq!(
+            path_to_components(nested.as_ucstr()),
+            vec![b"a".to_vec(), b"bc".to_vec(), b"d e".to_vec()]
+        );
+        let unicode = U16CString::from_str("\\日本語").unwrap();
+        assert_eq!(
+            path_to_components(unicode.as_ucstr()),
+            vec!["日本語".as_bytes().to_vec()]
+        );
     }
 }

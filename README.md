@@ -15,6 +15,7 @@ ext4win mount disk.img X:             # read/write drive letter
 ext4win mount disk.img X: --ro        # read-only
 ext4win mount \\.\G: X:               # a volume/partition handle (no admin needed)
 ext4win mount --disk 1 --partition 2 Y:
+ext4win unmount 12345                 # stop a mount (Ctrl+C works too)
 ```
 
 ## Status
@@ -113,10 +114,10 @@ the installed driver.
   volume handle (`\\.\G:`), which Windows lets the interactive user open
   without elevation; the driver then does read-modify-write for the unaligned
   metadata writes raw volumes reject.
-* `ext4win unmount` is not implemented; stop the `mount` process (Ctrl+C) and
-  the drive letter disappears. Because there is no transactional journal, a
-  Ctrl+C is treated like a crash: the volume stays marked dirty and the next
-  read/write mount requires `e2fsck` first.
+* `ext4win unmount <pid>` stops a mount through a named event (the pid is
+  printed by `mount`); Ctrl+C also stops it. Both flush everything and mark the
+  volume clean. If the process is killed instead, the volume stays marked dirty
+  and the next read/write mount requires `e2fsck` first.
 * Performance is modest: one serialized dispatcher thread and no block cache.
 
 ## Tests

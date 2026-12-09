@@ -59,6 +59,11 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         gid: u32,
     },
+    /// Stop a mounted filesystem cleanly (flushes and marks it clean).
+    Unmount {
+        /// Process id printed by `ext4win mount`.
+        pid: u32,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -162,6 +167,7 @@ fn main() -> Result<()> {
             uid,
             gid,
         ),
+        Command::Unmount { pid } => cmd_unmount(pid),
     }
 }
 
@@ -361,13 +367,110 @@ fn cmd_mount(
         FileSystemHost::new(volume_params, driver).context("WinFsp initialisation failed")?;
     host.mount(mountpoint)
         .with_context(|| format!("cannot mount on {mountpoint}"))?;
+
+    let stop = stop_signals();
+    let pid = std::process::id();
     println!(
-        "mounted {}{} on {mountpoint} (ctrl+c to stop)",
+        "mounted {}{} on {mountpoint} (pid {pid}; Ctrl+C or `ext4win unmount {pid}` to stop)",
         source.describe(),
         if read_only { " (read-only)" } else { "" }
     );
     FileSystemHost::<Driver>::start(&mut host).context("WinFsp dispatcher failed")?;
+    let _ = stop.recv();
+    host.stop();
+    host.unmount();
     println!("unmounted {}", source.describe());
+    Ok(())
+}
+
+/// Signals that a mount should stop: Ctrl+C, or `ext4win unmount <pid>`.
+///
+/// The WinFsp dispatcher runs on its own threads and `start` returns
+/// immediately, so the mount process must block on something.  Both paths
+/// only poke a channel; the teardown happens on the main thread so the
+/// filesystem is flushed and marked clean.
+fn stop_signals() -> std::sync::mpsc::Receiver<()> {
+    use std::sync::mpsc;
+    use std::sync::OnceLock;
+
+    static SIGNAL: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+
+    unsafe extern "system" fn handler(_ctrl: u32) -> i32 {
+        if let Some(tx) = SIGNAL.get() {
+            let _ = tx.send(());
+        }
+        1 // handled; keep the process alive long enough to unmount
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let _ = SIGNAL.set(tx.clone());
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(handler), 1);
+    }
+
+    if let Some(handle) = create_stop_event() {
+        let tx = tx.clone();
+        // The wait is on a dedicated thread; it returns when `unmount` sets
+        // the event or the process exits.  The handle is moved as an
+        // integer because raw Win32 handles are not `Send`.
+        let handle = handle as usize;
+        std::thread::spawn(move || {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+            let handle = handle as windows_sys::Win32::Foundation::HANDLE;
+            unsafe {
+                WaitForSingleObject(handle, INFINITE);
+                CloseHandle(handle);
+            }
+            let _ = tx.send(());
+        });
+    }
+    rx
+}
+
+fn stop_event_name(pid: u32) -> String {
+    format!("Local\\ext4win-stop-{pid}")
+}
+
+fn wide_name(name: &str) -> Vec<u16> {
+    name.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn create_stop_event() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    let name = wide_name(&stop_event_name(std::process::id()));
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    (!handle.is_null()).then_some(handle)
+}
+
+fn cmd_unmount(pid: u32) -> Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        OpenEventW, OpenProcess, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+    };
+
+    // PROCESS_ACCESS_RIGHTS has no named SYNCHRONIZE constant in windows-sys;
+    // the value is shared with file access rights.
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    let name = wide_name(&stop_event_name(pid));
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    if event.is_null() {
+        bail!("no mounted ext4win process with pid {pid}");
+    }
+    unsafe {
+        SetEvent(event);
+        CloseHandle(event);
+    }
+    // Wait for the mount process to finish its clean teardown.
+    let process: HANDLE = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if !process.is_null() {
+        unsafe {
+            WaitForSingleObject(process, INFINITE);
+            CloseHandle(process);
+        }
+    }
+    println!("unmounted pid {pid}");
     Ok(())
 }
 
