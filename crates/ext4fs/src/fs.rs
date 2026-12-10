@@ -255,6 +255,12 @@ impl Fs {
     /// the handle, the cached superblock and the bitmaps all have to be
     /// refreshed afterwards.
     fn replay_journal(&mut self) -> Result<()> {
+        // e2fsprogs' recovery code keeps its revoke table in process-wide
+        // globals (and asserts on re-initialisation), so two replays running
+        // at once in one process -- tests, or a future multi-mount host --
+        // would abort.  Replays are rare; serialise them.
+        static REPLAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = REPLAY.lock().unwrap_or_else(|e| e.into_inner());
         let mut raw = self.raw;
         // SAFETY: `raw` is an open RW filesystem built on our io_manager.
         let ec = unsafe { ext2fs_run_ext3_journal(&mut raw) };
@@ -833,6 +839,7 @@ impl Fs {
             inode.flags()
         );
         if inode.blocks() > 0 {
+            unsafe { iomanager::note_blocks_freed(self.raw) };
             let ec = unsafe {
                 sys::ext2fs_punch(self.raw, ino, inode.as_ptr(), ptr::null_mut(), 0, u64::MAX)
             };
@@ -1167,6 +1174,17 @@ impl Ext2File {
     }
 
     pub fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<usize> {
+        // File contents go to disk without being journalled, so they must not
+        // land on a block whose previous owner's deletion is not durable yet:
+        // after a crash that owner would reappear holding these bytes.  Make
+        // the freeing transaction durable first (ext4 instead refuses to reuse
+        // such blocks until their transaction commits).
+        if self.writable
+            && !self.fs.is_null()
+            && unsafe { iomanager::blocks_freed_pending(self.fs) }
+        {
+            commit_pending_raw(self.fs)?;
+        }
         self.begin();
         // With extents (the only layout ext4 writes) `ext2fs_file_write` only
         // touches the file's own data blocks: new extents and the inode are
@@ -1233,6 +1251,10 @@ impl Ext2File {
     }
 
     pub fn set_size(&mut self, size: u64) -> Result<()> {
+        if self.writable && !self.fs.is_null() {
+            // A shrink frees blocks; see `iomanager::blocks_freed_pending`.
+            unsafe { iomanager::note_blocks_freed(self.fs) };
+        }
         self.begin();
         let result = check(unsafe { sys::ext2fs_file_set_size2(self.file, size as i64) });
         let ended = self.end();

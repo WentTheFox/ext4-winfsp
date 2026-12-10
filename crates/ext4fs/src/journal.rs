@@ -114,6 +114,13 @@ pub struct Journal {
     maxlen: u64,
     /// Id of the next transaction.
     sequence: u32,
+    /// Where the next transaction's log blocks go.  Transactions are laid
+    /// out one after another instead of all starting at `first`: reusing the
+    /// start of the log would overwrite the previous (already checkpointed)
+    /// transaction while the journal superblock still points at it, and a
+    /// power cut could then leave its old commit record next to the new
+    /// transaction's data blocks, which recovery would replay as garbage.
+    head: u64,
     tags: TagFormat,
     csum_seed: u32,
     /// The journal superblock, kept up to date and written back on commit.
@@ -187,6 +194,7 @@ impl Journal {
             first,
             maxlen,
             sequence,
+            head: first,
             tags,
             csum_seed,
             superblock,
@@ -272,7 +280,18 @@ impl Journal {
     ) -> io::Result<()> {
         let bs = self.blocksize as usize;
         let tid = self.sequence;
-        let mut log = self.first;
+
+        // Make room: the transaction needs its descriptors, its data blocks
+        // and a commit block, contiguously.  When it would run off the end of
+        // the log, empty the log (everything before this point is already
+        // checkpointed and durable) and start again from the beginning.
+        let descriptors = blocks.len().div_ceil(self.tags_per_descriptor());
+        let needed = (blocks.len() + descriptors + 1) as u64;
+        if self.head + needed > self.maxlen {
+            self.mark_empty(backend)?;
+        }
+        let start = self.head;
+        let mut log = start;
         // Log blocks are contiguous in the inode, so the whole transaction
         // body usually leaves as a handful of large writes.
         let mut log_writer = BlockWriter::new(backend, self.blocksize);
@@ -346,7 +365,7 @@ impl Journal {
         // 3. Point the journal at the transaction before checkpointing it, so
         //    a crash during the checkpoint is recoverable.
         put_be32(&mut self.superblock, sb::SEQUENCE, tid);
-        put_be32(&mut self.superblock, sb::START, self.first as u32);
+        put_be32(&mut self.superblock, sb::START, start as u32);
         self.superblock_csum_set();
         write_block(
             backend,
@@ -369,6 +388,32 @@ impl Journal {
         backend.flush()?;
 
         self.sequence = tid.wrapping_add(1);
+        // `log` is the commit block; the next transaction follows it.
+        self.head = log + 1;
+        Ok(())
+    }
+
+    /// Does the journal superblock still point at a transaction?  After a
+    /// commit it does, even once that transaction has been checkpointed.
+    pub fn is_live(&self) -> bool {
+        be32(&self.superblock, sb::START) != 0
+    }
+
+    /// Empty the log if it still points at an already-checkpointed
+    /// transaction.
+    ///
+    /// Recovery replays whatever the log holds, and a replay is only
+    /// harmless while every block in it still has the role it had when it was
+    /// journalled.  File contents are written in place without a journal
+    /// record, so once one of them lands on a block that an old transaction
+    /// journalled as metadata (a freed directory or extent block, say), a
+    /// crash would let recovery overwrite the new file contents with that old
+    /// metadata.  jbd2 uses revoke records for this; emptying the log before
+    /// the first in-place data write achieves the same without them.
+    pub fn empty_if_live(&mut self, backend: &mut dyn Backend) -> io::Result<()> {
+        if self.is_live() {
+            self.mark_empty(backend)?;
+        }
         Ok(())
     }
 
@@ -384,7 +429,9 @@ impl Journal {
             &self.superblock,
             self.superblock.len(),
         )?;
-        backend.flush()
+        backend.flush()?;
+        self.head = self.first;
+        Ok(())
     }
 
     fn write_tag(

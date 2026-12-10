@@ -280,6 +280,11 @@ struct ChannelState {
     /// Greater than zero while the caller is writing file contents rather than
     /// filesystem metadata; those blocks skip the journal.
     data_depth: u32,
+    /// Blocks were freed since the last commit.  Their new owner's contents
+    /// must not be written in place until the freeing transaction is durable:
+    /// file data skips the journal, so a crash in between would bring the old
+    /// file back with the new file's bytes in it.  See [`blocks_freed_pending`].
+    freed_since_commit: bool,
     /// Locations of fs metadata blocks, or `None` when the data fast path must
     /// not be used.
     metadata: Option<std::sync::Arc<MetadataMap>>,
@@ -445,6 +450,8 @@ impl ChannelState {
         if tx.is_empty() {
             return Ok(());
         }
+        // Frees recorded so far are part of this transaction.
+        self.freed_since_commit = false;
         // Whatever this transaction wrote is about to change on disk, so no
         // prefetched block may be served from the old contents afterwards.
         self.read_cache.clear();
@@ -477,6 +484,11 @@ impl ChannelState {
             }
         }
         if !direct.is_empty() {
+            // In-place data is about to land; make sure no old transaction in
+            // the log can be replayed over it.  See `Journal::empty_if_live`.
+            if let Some(journal) = self.journal.as_mut() {
+                journal.empty_if_live(&mut *self.backend)?;
+            }
             {
                 let mut writer = BlockWriter::new(&mut *self.backend, self.block_size);
                 for (block, data) in &direct {
@@ -577,6 +589,7 @@ unsafe extern "C" fn io_open(
         transaction: None,
         depth: 0,
         data_depth: 0,
+        freed_since_commit: false,
         metadata: None,
         read_cache: ReadCache::default(),
         shadow: std::collections::HashMap::new(),
@@ -823,6 +836,28 @@ pub unsafe fn commit(fs: sys::ext2_filsys) -> io::Result<()> {
         Some(state) => state.finish_transaction(),
         None => Ok(()),
     }
+}
+
+/// Record that an operation freed data blocks (unlink, truncate).
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn note_blocks_freed(fs: sys::ext2_filsys) {
+    if let Some(state) = state_of(fs) {
+        state.freed_since_commit = true;
+    }
+}
+
+/// Have blocks been freed since the last commit?  If so the next write of
+/// file contents must commit first, so that a block can only be handed to a
+/// new file once the transaction that freed it is durable.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn blocks_freed_pending(fs: sys::ext2_filsys) -> bool {
+    state_of(fs).is_some_and(|state| state.freed_since_commit)
 }
 
 /// Mark the next writes as file contents rather than filesystem metadata.
