@@ -245,8 +245,21 @@ fn broker_open(disk: u32, write: bool) -> Result<std::fs::File> {
         .context("cannot reach ext4win-broker (is it running?)")?;
     let mode = if write { "rw" } else { "ro" };
     pipe.write_all(format!("OPEN {disk} {mode}\n").as_bytes())?;
-    let mut reply = String::new();
-    pipe.read_to_string(&mut reply)?;
+    // Read up to the newline.  The broker disconnects its end after replying,
+    // and a read after that fails with ERROR_PIPE_NOT_CONNECTED (233) rather
+    // than reporting end-of-file, so 233 and ERROR_BROKEN_PIPE (109) both
+    // just end the reply.
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !bytes.contains(&b'\n') {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.raw_os_error(), Some(109) | Some(233)) => break,
+            Err(e) => return Err(e).context("cannot read the broker's reply"),
+        }
+    }
+    let reply = String::from_utf8_lossy(&bytes);
     let reply = reply.trim();
     let Some(rest) = reply.strip_prefix("OK ") else {
         bail!("broker refused: {reply}");

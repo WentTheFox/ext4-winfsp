@@ -54,4 +54,17 @@ Assert ($null -eq (Get-Service ext4win-broker -ErrorAction SilentlyContinue)) 'b
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 Assert (-not ($machinePath -split ';' -contains $dir)) 'install dir removed from PATH'
 Assert (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\WinFsp') 'WinFsp left in place (other software may use it)'
+
+# Second cycle: a silent uninstall that opts in to removing WinFsp as well.
+Write-Host '--- reinstall, then uninstall with /REMOVEWINFSP'
+$p = Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
+Assert ($p.ExitCode -eq 0) 'reinstall over an existing WinFsp succeeds'
+Assert (Test-Path "$dir\ext4win.exe") 'ext4win.exe reinstalled'
+$unins = Get-ChildItem "$dir\unins*.exe" | Select-Object -First 1
+$p = Start-Process $unins.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/REMOVEWINFSP' -Wait -PassThru
+Assert ($p.ExitCode -eq 0) 'uninstaller with /REMOVEWINFSP exit code 0'
+$deadline = (Get-Date).AddSeconds(120)
+while (((Test-Path "$dir\ext4win.exe") -or (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\WinFsp')) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+Assert (-not (Test-Path "$dir\ext4win.exe")) 'ext4win.exe removed (second cycle)'
+Assert (-not (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\WinFsp')) 'WinFsp removed on request'
 Write-Host 'installer test passed'

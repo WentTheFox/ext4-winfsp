@@ -128,10 +128,77 @@ begin
   end;
 end;
 
+// Product code of the installed WinFsp, or '' if none.
+function WinFspProductCode(): String;
+var
+  keys: TArrayOfString;
+  i: Integer;
+  name, base: String;
+begin
+  Result := '';
+  base := 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall';
+  if not RegGetSubkeyNames(HKLM32, base, keys) then exit;
+  for i := 0 to GetArrayLength(keys) - 1 do
+    if (Copy(keys[i], 1, 1) = '{')
+       and RegQueryStringValue(HKLM32, base + '\' + keys[i], 'DisplayName', name)
+       and (Pos('WinFsp', name) = 1) then
+    begin
+      Result := keys[i];
+      exit;
+    end;
+end;
+
+function UninstallSwitch(Name: String): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  for i := 1 to ParamCount do
+    if CompareText(ParamStr(i), Name) = 0 then
+      Result := True;
+end;
+
+function WantRemoveWinFsp(): Boolean;
+begin
+  if WinFspProductCode() = '' then
+  begin
+    Result := False;
+    exit;
+  end;
+  // Silent uninstalls opt in with /REMOVEWINFSP; interactive ones are asked,
+  // defaulting to No because other programs may depend on WinFsp.
+  if UninstallSwitch('/REMOVEWINFSP') then
+    Result := True
+  else
+    Result := MsgBox('Also uninstall WinFsp?' + #13#10#13#10 +
+      'WinFsp is the driver framework ext4win runs on. Other programs ' +
+      '(for example SSHFS-Win or Cryptomator) may also use it, so it is ' +
+      'normally safe to leave installed.',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+end;
+
+var
+  RemoveWinFsp: Boolean;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  code: Integer;
+  guid: String;
 begin
   if CurUninstallStep = usUninstall then
+  begin
+    RemoveWinFsp := WantRemoveWinFsp();
     StopAndRemoveService();
+  end;
   if CurUninstallStep = usPostUninstall then
+  begin
     RemoveFromPath(ExpandConstant('{app}'));
+    // ext4win is gone first, so WinFsp has no client of ours left to break.
+    if RemoveWinFsp then
+    begin
+      guid := WinFspProductCode();
+      if guid <> '' then
+        Exec('msiexec.exe', '/x ' + guid + ' /qn /norestart', '', SW_HIDE, ewWaitUntilTerminated, code);
+    end;
+  end;
 end;
