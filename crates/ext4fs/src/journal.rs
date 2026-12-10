@@ -127,6 +127,12 @@ pub struct Journal {
     superblock: Vec<u8>,
     /// Journal-relative block number to filesystem block number.
     map: Vec<u64>,
+    /// Filesystem blocks the transactions still pointed at by the journal
+    /// superblock carry.  Only meaningful while `live_unknown` is false.
+    live_blocks: std::collections::HashSet<u64>,
+    /// The log was already live when it was opened, so what it holds is not
+    /// known.
+    live_unknown: bool,
 }
 
 impl Journal {
@@ -197,8 +203,10 @@ impl Journal {
             head: first,
             tags,
             csum_seed,
+            live_unknown: be32(&superblock, sb::START) != 0,
             superblock,
             map,
+            live_blocks: std::collections::HashSet::new(),
         };
         if journal.tags.csum().is_some() {
             let provided = be32(&journal.superblock, sb::CHECKSUM);
@@ -387,6 +395,7 @@ impl Journal {
         checkpoint.flush()?;
         backend.flush()?;
 
+        self.live_blocks.extend(blocks.iter().map(|(b, _)| *b));
         self.sequence = tid.wrapping_add(1);
         // `log` is the commit block; the next transaction follows it.
         self.head = log + 1;
@@ -410,8 +419,19 @@ impl Journal {
     /// crash would let recovery overwrite the new file contents with that old
     /// metadata.  jbd2 uses revoke records for this; emptying the log before
     /// the first in-place data write achieves the same without them.
-    pub fn empty_if_live(&mut self, backend: &mut dyn Backend) -> io::Result<()> {
-        if self.is_live() {
+    ///
+    /// Only blocks a live transaction carries can be replayed over new data,
+    /// so the log is left alone (saving a write and a flush, each of which
+    /// costs ~100 ms on a USB stick) unless one of `targets` is among them.
+    pub fn empty_if_live(
+        &mut self,
+        backend: &mut dyn Backend,
+        mut targets: impl Iterator<Item = u64>,
+    ) -> io::Result<()> {
+        if !self.is_live() {
+            return Ok(());
+        }
+        if self.live_unknown || targets.any(|b| self.live_blocks.contains(&b)) {
             self.mark_empty(backend)?;
         }
         Ok(())
@@ -431,6 +451,8 @@ impl Journal {
         )?;
         backend.flush()?;
         self.head = self.first;
+        self.live_blocks.clear();
+        self.live_unknown = false;
         Ok(())
     }
 

@@ -1341,12 +1341,44 @@ impl Ext2File {
         // Realise the trailing partial block and the inode update while the
         // transaction is still open.
         let flushed = check(unsafe { sys::ext2fs_file_flush(self.file) });
+        if direct && flushed.is_ok() {
+            if let Ok(n) = &result {
+                if *n > 0 {
+                    self.mark_last_block_data(offset + *n as u64 - 1);
+                }
+            }
+        }
         let ended = self.end();
         result.and_then(|n| {
             flushed?;
             ended?;
             Ok(n)
         })
+    }
+
+    /// The flush above wrote the block holding byte `last` outside the data
+    /// section; it is file data, so let it bypass the journal like the rest.
+    fn mark_last_block_data(&mut self, last: u64) {
+        let bs = unsafe { iomanager::block_size(self.fs) } as u64;
+        if bs == 0 {
+            return;
+        }
+        let mut phys: u64 = 0;
+        let ec = unsafe {
+            sys::ext2fs_bmap2(
+                self.fs,
+                sys::ext2fs_file_get_inode_num(self.file),
+                sys::ext2fs_file_get_inode(self.file),
+                ptr::null_mut(),
+                0,
+                last / bs,
+                ptr::null_mut(),
+                &mut phys,
+            )
+        };
+        if ec == 0 && phys != 0 {
+            unsafe { iomanager::mark_data(self.fs, phys) };
+        }
     }
 
     /// Does this inode use the extent tree layout?

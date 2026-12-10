@@ -742,6 +742,9 @@ pub struct IoStats {
     pub device_read_nanos: std::sync::atomic::AtomicU64,
     pub device_writes: std::sync::atomic::AtomicU64,
     pub device_write_bytes: std::sync::atomic::AtomicU64,
+    pub device_write_nanos: std::sync::atomic::AtomicU64,
+    pub device_flushes: std::sync::atomic::AtomicU64,
+    pub device_flush_nanos: std::sync::atomic::AtomicU64,
     /// Read requests that reached the driver (what Windows asked for).
     pub client_reads: std::sync::atomic::AtomicU64,
     pub client_read_bytes: std::sync::atomic::AtomicU64,
@@ -789,13 +792,25 @@ impl Backend for StatsBackend {
         self.stats
             .device_write_bytes
             .fetch_add(buf.len() as u64, Relaxed);
-        self.inner.write_at(offset, buf)
+        let t = std::time::Instant::now();
+        let r = self.inner.write_at(offset, buf);
+        self.stats
+            .device_write_nanos
+            .fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        r
     }
     fn size(&self) -> u64 {
         self.inner.size()
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = std::time::Instant::now();
+        let r = self.inner.flush();
+        self.stats.device_flushes.fetch_add(1, Relaxed);
+        self.stats
+            .device_flush_nanos
+            .fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        r
     }
     fn is_read_only(&self) -> bool {
         self.inner.is_read_only()

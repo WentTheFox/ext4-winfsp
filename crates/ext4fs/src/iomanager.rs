@@ -652,7 +652,7 @@ impl ChannelState {
             // In-place data is about to land; make sure no old transaction in
             // the log can be replayed over it.  See `Journal::empty_if_live`.
             if let Some(journal) = self.journal.as_mut() {
-                journal.empty_if_live(&mut *self.backend)?;
+                journal.empty_if_live(&mut *self.backend, direct.iter().map(|(b, _)| *b))?;
             }
             {
                 let mut writer = BlockWriter::new(&mut *self.backend, self.block_size);
@@ -1049,6 +1049,31 @@ pub unsafe fn begin_data(fs: sys::ext2_filsys) {
 pub unsafe fn end_data(fs: sys::ext2_filsys) {
     if let Some(state) = state_of(fs) {
         state.data_depth = state.data_depth.saturating_sub(1);
+    }
+}
+
+/// Treat `block` as file data in the open transaction, if it is pending and
+/// is not filesystem metadata.
+///
+/// `ext2fs_file_flush` writes a file's last, partly buffered block outside the
+/// data section, so it would otherwise be journalled: three commands for one
+/// block, which on a device that charges ~100 ms per command costs as much as
+/// the megabyte of data before it.
+///
+/// # Safety
+///
+/// `fs` must be an open filesystem that uses this io_manager.
+pub unsafe fn mark_data(fs: sys::ext2_filsys, block: u64) {
+    if let Some(state) = state_of(fs) {
+        let is_metadata = state
+            .metadata
+            .as_ref()
+            .is_some_and(|map| map.contains(block));
+        if let Some(tx) = state.transaction.as_mut() {
+            if !is_metadata && tx.blocks.contains_key(&block) {
+                tx.data.insert(block);
+            }
+        }
     }
 }
 

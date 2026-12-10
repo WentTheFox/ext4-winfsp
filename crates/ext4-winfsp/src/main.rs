@@ -407,7 +407,7 @@ fn cmd_list() -> Result<()> {
 fn spawn_stats_reporter(stats: std::sync::Arc<ext4fs::IoStats>, secs: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     std::thread::spawn(move || {
-        let mut last = [0u64; 15];
+        let mut last = [0u64; 20];
         loop {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             let now = [
@@ -426,6 +426,11 @@ fn spawn_stats_reporter(stats: std::sync::Arc<ext4fs::IoStats>, secs: u64) {
                 stats.read_nanos.load(Relaxed),
                 stats.lock_wait_nanos.load(Relaxed),
                 stats.cleanups.load(Relaxed),
+                stats.device_write_bytes.load(Relaxed),
+                stats.device_write_nanos.load(Relaxed),
+                stats.device_flushes.load(Relaxed),
+                stats.device_flush_nanos.load(Relaxed),
+                0,
             ];
             let d: Vec<u64> = now.iter().zip(last).map(|(n, l)| n - l).collect();
             last = now;
@@ -434,7 +439,7 @@ fn spawn_stats_reporter(stats: std::sync::Arc<ext4fs::IoStats>, secs: u64) {
             }
             let us = |n: u64, c: u64| n as f64 / 1e3 / c.max(1) as f64;
             eprintln!(
-                "stats/{secs}s: opens={} security={} cleanups={} listings={} | client reads={} ({} KB) | device reads={} ({} KB, {:.1} ms avg, {:.0}% busy) | in driver: open {:.0} us, security {:.0} us, read {:.0} us, lock wait {:.0} us/request",
+                "stats/{secs}s: opens={} security={} cleanups={} listings={} | client reads={} ({} KB) | device reads={} ({} KB, {:.1} ms avg, {:.0}% busy) | writes={} ({} KB, {:.1} ms avg) flushes={} ({:.1} ms avg) | in driver: open {:.0} us, security {:.0} us, read {:.0} us, lock wait {:.0} us/request",
                 d[7],
                 d[9],
                 d[14],
@@ -445,6 +450,11 @@ fn spawn_stats_reporter(stats: std::sync::Arc<ext4fs::IoStats>, secs: u64) {
                 d[1] / 1024,
                 d[2] as f64 / 1e6 / d[0].max(1) as f64,
                 d[2] as f64 / 1e9 / secs as f64 * 100.0,
+                d[3],
+                d[15] / 1024,
+                d[16] as f64 / 1e6 / d[3].max(1) as f64,
+                d[17],
+                d[18] as f64 / 1e6 / d[17].max(1) as f64,
                 us(d[11], d[7]),
                 us(d[10], d[9]),
                 us(d[12], d[5]),
