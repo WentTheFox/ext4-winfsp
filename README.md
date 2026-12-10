@@ -103,7 +103,24 @@ the installed driver.
 Windows assigns the partition's own drive letter to the *raw* volume, and an
 ext4 filesystem cannot be mounted on a letter that is already taken. To make
 the ext4 filesystem itself appear on a drive letter (say `G:`, clickable in
-Explorer, like a system drive), free the letter once, from an elevated prompt:
+Explorer, like a system drive), free the letter once, from an elevated prompt.
+
+The disk and partition numbers below (`3` and `1`) are examples. Find yours by
+looking up the drive letter Windows gave the partition:
+
+```powershell
+Get-Partition -DriveLetter G | Select-Object DiskNumber, PartitionNumber
+```
+
+or list everything and pick the disk by its size and name:
+
+```powershell
+Get-Disk                                   # the Number column is the disk number
+Get-Partition -DiskNumber 3                # the PartitionNumber column
+```
+
+Check the size and friendly name before continuing, since these commands change
+the wrong disk if the number is wrong. Then:
 
 ```powershell
 Set-Partition -DiskNumber 3 -PartitionNumber 1 -NoDefaultDriveLetter $true
