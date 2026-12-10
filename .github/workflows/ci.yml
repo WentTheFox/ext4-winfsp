@@ -137,3 +137,26 @@ jobs:
             git commit --quiet -m "Benchmark results for ${GITHUB_SHA::7}" || true
           fi
           git push origin HEAD:refs/heads/bench-history
+
+  # The broker against a real (virtual) Windows disk: what it grants, what it
+  # refuses, that a granted handle stays inside its partition, and a
+  # read/write mount through it that unmounts clean.  The runner is an
+  # administrator, which creating the VHD needs.
+  broker:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install WinFsp
+        run: choco install winfsp --yes --no-progress
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release -p ext4-winfsp -p ext4win-broker
+
+      - name: Test the broker on a virtual disk
+        shell: powershell
+        run: ./installer/test-broker.ps1

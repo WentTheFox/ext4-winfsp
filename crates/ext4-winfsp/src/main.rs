@@ -128,29 +128,12 @@ impl SourceArgs {
             .partition
             .context("--partition is required with --disk")?;
         if self.broker {
-            let handle = broker_open(disk, write)?;
+            // The broker hands over a handle to this one partition, so the
+            // filesystem starts at offset 0 and there is nothing to parse.
+            let handle = broker_open(disk, partition, write)?;
             let length = DiskBackend::file_length(&handle)
-                .with_context(|| format!("cannot query {device} through the broker"))?;
-            let mut table = DiskBackend::from_file(
-                handle
-                    .try_clone()
-                    .context("cannot duplicate the broker handle")?,
-                0,
-                length,
-                false,
-            );
-            let (kind, parts) = ext4fs::parttab::parse(&mut table)
-                .with_context(|| format!("cannot read the partition table of {device}"))?;
-            let part = parts
-                .iter()
-                .find(|p| p.number == partition)
-                .with_context(|| format!("{device} has no partition {partition} ({kind:?})"))?;
-            return Ok(Box::new(DiskBackend::from_file(
-                handle,
-                part.offset,
-                part.size,
-                write,
-            )));
+                .with_context(|| format!("cannot query {device} partition {partition}"))?;
+            return Ok(Box::new(DiskBackend::from_file(handle, 0, length, write)));
         }
         let length = DiskBackend::device_length(&device)
             .with_context(|| format!("cannot query {device} (are you an administrator?)"))?;
@@ -232,9 +215,9 @@ fn main() -> Result<()> {
     }
 }
 
-/// Ask the privileged broker for a handle to `\\.\PhysicalDrive<disk>`.  The
+/// Ask the privileged broker for a handle to one partition of a disk.  The
 /// reply carries the handle's value inside this process.
-fn broker_open(disk: u32, write: bool) -> Result<std::fs::File> {
+fn broker_open(disk: u32, partition: u32, write: bool) -> Result<std::fs::File> {
     use std::io::{Read, Write};
     use std::os::windows::io::{FromRawHandle, RawHandle};
 
@@ -244,7 +227,7 @@ fn broker_open(disk: u32, write: bool) -> Result<std::fs::File> {
         .open(r"\\.\pipe\ext4win-broker")
         .context("cannot reach ext4win-broker (is it running?)")?;
     let mode = if write { "rw" } else { "ro" };
-    pipe.write_all(format!("OPEN {disk} {mode}\n").as_bytes())?;
+    pipe.write_all(format!("OPEN {disk} {partition} {mode}\n").as_bytes())?;
     // Read up to the newline.  The broker disconnects its end after replying,
     // and a read after that fails with ERROR_PIPE_NOT_CONNECTED (233) rather
     // than reporting end-of-file, so 233 and ERROR_BROKEN_PIPE (109) both

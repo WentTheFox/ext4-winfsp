@@ -98,6 +98,38 @@ the installed driver.
   * all filesystem operations are serialized through one mutex, because
     libext2fs is not thread-safe.
 
+## Mounting without administrator rights (the broker)
+
+Opening a raw disk needs administrator rights, but the mount has to run in the
+user's own session or the drive never appears in their Explorer.  The installer
+therefore registers `ext4win-broker`, a small Windows service that does one
+job: it opens a *single partition* and duplicates the handle into the
+requesting process.  `ext4win mount --disk N --partition P --broker H:` then
+runs unprivileged.  What the broker checks, in order:
+
+1. the client is an interactive user, and the process receiving the handle
+   belongs to the same user and session as the connection;
+2. the disk is not the one holding the Windows system volume;
+3. the handle is for the partition device itself, so Windows confines the
+   client to that partition's bytes (never the whole disk or its partition
+   table);
+4. the partition holds an ext2/3/4 superblock; NTFS, BitLocker, swap and the
+   like are refused;
+5. read/write is granted only for volumes whose UUID is in
+   `%ProgramData%\ext4win\rw-allowed.txt`, which only administrators can
+   change.  Everyone may mount any ext volume read-only.
+
+```powershell
+ext4win-broker trust <uuid>      # as administrator: allow read/write for a volume
+ext4win-broker untrust <uuid>
+ext4win-broker trusted           # list them
+```
+
+The UUID is shown by `ext4win info --disk N --partition P --broker`, and in the
+broker's refusal message.  Every grant and refusal is written to the Windows
+Application event log (source `ext4win-broker`).
+`installer/test-broker.ps1` tests all of this against a virtual disk.
+
 ## As a fixed drive letter
 
 Windows assigns the partition's own drive letter to the *raw* volume, and an
