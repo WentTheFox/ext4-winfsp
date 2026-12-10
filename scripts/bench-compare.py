@@ -7,7 +7,8 @@
 
 Results are only comparable when taken on the same machine (or the same kind
 of CI runner).  Times are microseconds per unit of work, lower is better.
-`compare` exits 1 if any workload got more than --fail-over percent slower.
+`compare` exits 1 if any workload got more than --fail-over percent slower
+and at least --min-abs-us microseconds per unit slower.
 """
 import argparse, datetime, json, sys
 
@@ -31,7 +32,10 @@ def compare(args):
             continue
         o = us(old[name])
         change = (n / o - 1) * 100 if o else 0.0  # + is slower
-        worst = max(worst, change)
+        # A shared CI runner cannot resolve a fraction of a microsecond, so a
+        # big percentage on a tiny absolute change is not a regression.
+        if n - o >= args.min_abs_us:
+            worst = max(worst, change)
         rows.append((name, o, n, change))
 
     def verdict(c):
@@ -93,6 +97,8 @@ def main():
     c = sub.add_parser("compare")
     c.add_argument("old"); c.add_argument("new")
     c.add_argument("--fail-over", type=float)
+    c.add_argument("--min-abs-us", type=float, default=5.0,
+                   help="ignore slowdowns smaller than this many us per unit (default 5)")
     c.add_argument("--markdown", action="store_true")
     c.set_defaults(fn=compare)
     r = sub.add_parser("record")

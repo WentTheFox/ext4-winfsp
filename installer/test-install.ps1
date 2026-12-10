@@ -93,3 +93,7 @@ Wait-UninstallDone 180
 Assert (-not (Test-Path "$dir\ext4win.exe")) 'ext4win.exe removed (second cycle)'
 Assert (-not (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\WinFsp')) 'WinFsp removed on request'
 Write-Host 'installer test passed'
+# The script reached its end, so every Assert passed; do not let the exit code of
+# an earlier native command (the broker refusal check exits non-zero on purpose)
+# become the exit code of the whole script.
+exit 0

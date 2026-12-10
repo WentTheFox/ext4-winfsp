@@ -119,7 +119,9 @@ jobs:
           path: bench.json
 
       - name: Record the result (main only)
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        # Also when the gate above failed: the history should show the slow
+        # commit, not skip it and keep comparing against an older one.
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
         shell: bash
         run: |
           python scripts/bench-compare.py record history.jsonl bench.json --commit "$GITHUB_SHA"
