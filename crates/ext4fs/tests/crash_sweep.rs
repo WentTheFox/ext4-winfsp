@@ -538,6 +538,8 @@ struct RunResult {
     last_sync: usize,
     /// Did the workload stop on an error (the simulated power loss)?
     crashed: bool,
+    /// The operation that failed and why, for the dry run's diagnostics.
+    failure: Option<String>,
 }
 
 fn open_rw(disk: &Arc<Mutex<Disk>>, size: u64) -> ext4fs::Result<Fs> {
@@ -558,6 +560,7 @@ fn run_workload(fs: &mut Fs, ops: &[Op]) -> RunResult {
         completed: 0,
         last_sync: 0,
         crashed: false,
+        failure: None,
     };
     for op in ops {
         match apply_fs(fs, op) {
@@ -567,8 +570,9 @@ fn run_workload(fs: &mut Fs, ops: &[Op]) -> RunResult {
                     r.last_sync = r.completed;
                 }
             }
-            Err(_) => {
+            Err(e) => {
                 r.crashed = true;
+                r.failure = Some(format!("op #{} ({}): {e}", r.completed, describe(op)));
                 return r;
             }
         }
@@ -576,9 +580,32 @@ fn run_workload(fs: &mut Fs, ops: &[Op]) -> RunResult {
     // A final sync, like an unmount would do.
     match fs.flush() {
         Ok(()) => r.last_sync = r.completed,
-        Err(_) => r.crashed = true,
+        Err(e) => {
+            r.crashed = true;
+            r.failure = Some(format!("final flush: {e}"));
+        }
     }
     r
+}
+
+fn describe(op: &Op) -> String {
+    match op {
+        Op::Mkdir(p) => format!("mkdir {p}"),
+        Op::Create(p, _) => format!("create {p}"),
+        Op::Write {
+            path,
+            off,
+            data,
+            in_place,
+        } => format!(
+            "write {path} at {off} len {} in_place={in_place}",
+            data.len()
+        ),
+        Op::Truncate(p, l) => format!("truncate {p} to {l}"),
+        Op::Rename(a, b) => format!("rename {a} -> {b}"),
+        Op::Unlink(p) => format!("unlink {p}"),
+        Op::Sync => "sync".into(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -732,9 +759,13 @@ fn e2fsck_clean(image: &Path) -> Option<(bool, String)> {
         ])
         .output()
         .ok()?;
-    let text =
-        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    if text.contains("not found") || text.contains("WSL_E_") || text.is_empty() {
+    // wsl.exe reports its own problems (no distribution installed, as on CI
+    // runners) as UTF-16 text, so drop the NULs before looking at the text.
+    let text = (String::from_utf8_lossy(&out.stdout).into_owned()
+        + &String::from_utf8_lossy(&out.stderr))
+        .replace('\0', "");
+    // Only real e2fsck output counts; anything else means "not available".
+    if !text.contains("Pass 1") && !text.contains("e2fsck") {
         return None;
     }
     FSCK_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -964,7 +995,11 @@ fn sweep(image_name: &str, workload_seed: u64, n_ops: usize) {
         let mut fs = open_rw(&disk, size).expect("mount");
         disk.lock().unwrap().events = 0;
         let r = run_workload(&mut fs, &ops);
-        assert!(!r.crashed, "the dry run must not crash");
+        assert!(
+            !r.crashed,
+            "the dry run must not crash: {}",
+            r.failure.as_deref().unwrap_or("?")
+        );
         // Same as the crashing runs: nothing after this point is "committed".
         std::mem::forget(fs);
         let d = disk.lock().unwrap();
@@ -1073,4 +1108,13 @@ fn power_loss_sweep_4k_blocks() {
 fn power_loss_sweep_other_workload() {
     // A different operation mix, to vary which blocks are journalled together.
     sweep("default.img", 7, 90);
+}
+
+#[test]
+#[ignore]
+fn power_loss_one() {
+    let image = std::env::var("EXT4_CRASH_IMAGE").unwrap_or_else(|_| "default.img".into());
+    let seed = env_u64("EXT4_CRASH_WORKLOAD_SEED", 1);
+    let ops = env_u64("EXT4_CRASH_OPS", 80) as usize;
+    sweep(&image, seed, ops);
 }

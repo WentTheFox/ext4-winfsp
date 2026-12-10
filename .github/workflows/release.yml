@@ -1,53 +1,58 @@
 name: Release
 
-# Push a tag such as v0.2.0 to build the installer and attach it to a GitHub
-# release.  The tag must match the version in Cargo.toml.
+# Push a tag such as v0.2.0 to publish a release.  The tag must match the
+# version in Cargo.toml.
+#
+# This workflow builds and tests nothing itself.  CI already runs the format
+# check, clippy, the whole test suite and the installer's install / uninstall
+# test on every push, so a release requires a *successful completed CI run for
+# the tagged commit* and publishes the exact installer that run built and
+# tested.  If CI has not finished yet, or failed, the release fails; wait for a
+# green CI run (or fix it) and re-run this workflow.
 on:
   push:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: write   # create the release
+  actions: read     # find and download the CI run's artifact
 
 jobs:
-  installer:
-    runs-on: windows-latest
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: Check the tag matches Cargo.toml
-        shell: pwsh
         run: |
-          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $v" }
+          v=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.+)"/\1/')
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $v"; exit 1; }
 
-      - name: Install build tools
+      - name: Require a successful CI run for this exact commit
+        id: ci
         run: |
-          choco install winfsp --yes --no-progress
-          choco install innosetup --yes --no-progress
+          run=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push \
+                  --json databaseId,status,conclusion \
+                  --jq '[.[] | select(.status == "completed")] | first | "\(.databaseId) \(.conclusion)"')
+          echo "CI run for $GITHUB_SHA: ${run:-none}"
+          case "$run" in
+            *" success") echo "id=${run% *}" >> "$GITHUB_OUTPUT" ;;
+            "" | "null null") echo "::error::No completed CI run for $GITHUB_SHA. Wait for CI to finish, then re-run this workflow."; exit 1 ;;
+            *) echo "::error::CI did not succeed for $GITHUB_SHA ($run). Fix it, then tag a commit that passes."; exit 1 ;;
+          esac
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Download the installer CI built and tested
+        run: gh run download "${{ steps.ci.outputs.id }}" --name ext4win-setup --dir dist
 
-      - name: Build
-        run: cargo build --release --workspace
-
-      - name: Build installer
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ./installer/build.ps1
-
-      - name: Test the installer
-        shell: pwsh
-        run: ./installer/test-install.ps1 -Setup (Get-ChildItem dist/ext4win-setup-*.exe).FullName
+      - name: Verify the checksum and the version
+        working-directory: dist
+        run: |
+          sha256sum --check ext4win-setup-*.exe.sha256
+          v="${GITHUB_REF_NAME#v}"
+          ls "ext4win-setup-$v.exe" || { echo "::error::the CI artifact is not ext4win-setup-$v.exe"; ls; exit 1; }
 
       - name: Publish
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create $env:GITHUB_REF_NAME --generate-notes --verify-tag `
-            (Get-ChildItem dist/ext4win-setup-*.exe).FullName `
-            (Get-ChildItem dist/ext4win-setup-*.exe.sha256).FullName
+        run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag dist/ext4win-setup-*

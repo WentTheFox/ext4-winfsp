@@ -63,4 +63,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ext4win-setup
-          path: dist/ext4win-setup-*.exe
+          path: |
+            dist/ext4win-setup-*.exe
+            dist/ext4win-setup-*.exe.sha256
+          if-no-files-found: error

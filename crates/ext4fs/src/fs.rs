@@ -751,7 +751,14 @@ impl Fs {
         }
         let cname = c_name(name)?;
         let mode = sys::LINUX_S_IFDIR | (mode & 0o7777);
-        let ec = unsafe { sys::ext2fs_mkdir(self.raw, parent, 0, cname.as_ptr()) };
+        let mut ec = unsafe { sys::ext2fs_mkdir(self.raw, parent, 0, cname.as_ptr()) };
+        if ec == sys::EXT2_ET_DIR_NO_SPACE as crate::error::Errcode {
+            // The parent is full (or is an inline-data directory outgrowing
+            // its inode).  ext2fs_mkdir rolls back its allocations when the
+            // link fails, so grow the parent and try again, as debugfs does.
+            check(unsafe { sys::ext2fs_expand_dir(self.raw, parent) })?;
+            ec = unsafe { sys::ext2fs_mkdir(self.raw, parent, 0, cname.as_ptr()) };
+        }
         // ext2fs_mkdir does not return the inode number; look it up.
         check(ec)?;
         let ino = self.lookup(parent, name)?.ok_or(Error::NotFound)?;
@@ -774,8 +781,15 @@ impl Fs {
         }
         let cname = c_name(name)?;
         let ctarget = c_name(target)?;
-        let ec =
+        let mut ec =
             unsafe { sys::ext2fs_symlink(self.raw, parent, 0, cname.as_ptr(), ctarget.as_ptr()) };
+        if ec == sys::EXT2_ET_DIR_NO_SPACE as crate::error::Errcode {
+            // Same as mkdir: grow the parent directory and retry.
+            check(unsafe { sys::ext2fs_expand_dir(self.raw, parent) })?;
+            ec = unsafe {
+                sys::ext2fs_symlink(self.raw, parent, 0, cname.as_ptr(), ctarget.as_ptr())
+            };
+        }
         check(ec)?;
         self.lookup(parent, name)?.ok_or(Error::NotFound)
     }
