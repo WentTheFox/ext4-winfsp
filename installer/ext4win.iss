@@ -1,0 +1,137 @@
+; Inno Setup script for ext4win.  Build with installer\build.ps1, which
+; downloads and verifies the pinned WinFsp MSI and passes the version in.
+
+#ifndef AppVersion
+  #define AppVersion "0.0.0"
+#endif
+#ifndef WinFspMsi
+  #define WinFspMsi "winfsp.msi"
+#endif
+
+#define ServiceName "ext4win-broker"
+
+[Setup]
+AppId={{959398E5-109A-4EB2-8B12-0156EAA73FAB}
+AppName=ext4win
+AppVersion={#AppVersion}
+AppPublisher=WentTheFox
+AppPublisherURL=https://github.com/WentTheFox/ext4-winfsp
+AppSupportURL=https://github.com/WentTheFox/ext4-winfsp/issues
+DefaultDirName={autopf}\ext4win
+DefaultGroupName=ext4win
+DisableProgramGroupPage=yes
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+LicenseFile=..\LICENSE
+OutputDir=..\dist
+OutputBaseFilename=ext4win-setup-{#AppVersion}
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+ChangesEnvironment=yes
+UninstallDisplayIcon={app}\ext4win.exe
+CloseApplications=no
+
+[Files]
+Source: "..\target\release\ext4win.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\ext4win-broker.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\NOTICE"; DestDir: "{app}"; DestName: "NOTICE.txt"; Flags: ignoreversion
+Source: "{#WinFspMsi}"; DestDir: "{tmp}"; DestName: "winfsp.msi"; Flags: deleteafterinstall; Check: NeedsWinFsp
+
+[Registry]
+; Put ext4win on the machine PATH so "ext4win mount ..." works from any terminal.
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment";   ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}";   Check: NeedsAddPath(ExpandConstant('{app}'))
+
+[Code]
+function WinFspInstalled(): Boolean;
+var
+  dir: String;
+begin
+  Result := RegQueryStringValue(HKLM32, 'SOFTWARE\WinFsp', 'InstallDir', dir)
+            and FileExists(dir + 'bin\winfsp-x64.dll');
+end;
+
+function NeedsWinFsp(): Boolean;
+begin
+  Result := not WinFspInstalled();
+end;
+
+function NeedsAddPath(Param: string): Boolean;
+var
+  orig: string;
+begin
+  if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', orig) then
+  begin
+    Result := True;
+    exit;
+  end;
+  Result := Pos(';' + Lowercase(Param) + ';', ';' + Lowercase(orig) + ';') = 0;
+end;
+
+procedure RemoveFromPath(Param: string);
+var
+  orig, wanted: string;
+  p: Integer;
+begin
+  if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', orig) then
+    exit;
+  wanted := ';' + Lowercase(Param);
+  orig := ';' + orig;
+  p := Pos(wanted, Lowercase(orig));
+  if p = 0 then exit;
+  Delete(orig, p, Length(wanted));
+  Delete(orig, 1, 1);
+  RegWriteExpandStringValue(HKLM, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', orig);
+end;
+
+function Sc(Params: String): Integer;
+var
+  code: Integer;
+begin
+  if not Exec(ExpandConstant('{sys}\sc.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, code) then
+    code := -1;
+  Result := code;
+end;
+
+procedure StopAndRemoveService();
+begin
+  Sc('stop {#ServiceName}');
+  Sleep(1000);
+  Sc('delete {#ServiceName}');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  code: Integer;
+begin
+  if CurStep = ssInstall then
+  begin
+    // Upgrades: the old broker holds its exe open.
+    StopAndRemoveService();
+  end;
+  if CurStep = ssPostInstall then
+  begin
+    if NeedsWinFsp() then
+    begin
+      WizardForm.StatusLabel.Caption := 'Installing WinFsp...';
+      if not Exec('msiexec.exe', '/i "' + ExpandConstant('{tmp}\winfsp.msi') + '" /qn /norestart', '', SW_HIDE, ewWaitUntilTerminated, code)
+         or ((code <> 0) and (code <> 3010)) then
+        RaiseException('WinFsp could not be installed (msiexec exit code ' + IntToStr(code) + ').');
+    end;
+    // Automatic start: normal users cannot start a service themselves.
+    if Sc('create {#ServiceName} binPath= "\"' + ExpandConstant('{app}\ext4win-broker.exe') + '\" --service" start= auto DisplayName= "ext4win broker"') <> 0 then
+      RaiseException('Could not register the ext4win-broker service.');
+    Sc('description {#ServiceName} "Opens raw disks for ext4win so that mounting needs no administrator rights"');
+    Sc('start {#ServiceName}');
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    StopAndRemoveService();
+  if CurUninstallStep = usPostUninstall then
+    RemoveFromPath(ExpandConstant('{app}'));
+end;

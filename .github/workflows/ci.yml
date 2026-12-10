@@ -30,3 +30,37 @@ jobs:
       # tests/images/generated is absent (it is generated with mke2fs in WSL).
       - name: Test
         run: cargo test --workspace
+
+  # Builds the installer and runs it for real: install, check, uninstall,
+  # check.  The runner is an administrator, as the installer requires.
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: |
+          choco install winfsp --yes --no-progress
+          choco install innosetup --yes --no-progress
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --workspace
+
+      - name: Build installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./installer/build.ps1
+
+      - name: Install, verify, uninstall, verify
+        shell: pwsh
+        run: ./installer/test-install.ps1 -Setup (Get-ChildItem dist/ext4win-setup-*.exe).FullName
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ext4win-setup
+          path: dist/ext4win-setup-*.exe

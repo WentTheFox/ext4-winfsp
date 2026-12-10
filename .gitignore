@@ -5,3 +5,5 @@
 *.pdb
 *.lib.tmp
 .cargo/config.toml
+dist/
+installer/payload/

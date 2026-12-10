@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ext2fs-sys", "crates/ext4fs", "crates/ext4-winfsp"]
+members = ["crates/ext2fs-sys", "crates/ext4fs", "crates/ext4-winfsp", "crates/ext4win-broker"]
 
 [workspace.package]
 version = "0.1.0"

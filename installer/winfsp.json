@@ -1,0 +1,6 @@
+{
+  "tag": "v2.2",
+  "asset": "winfsp-2.2.26323.msi",
+  "sha256": "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19",
+  "source": "https://github.com/winfsp/winfsp/tree/v2.2"
+}

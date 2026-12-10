@@ -566,6 +566,23 @@ mod windows_impl {
             Ok(disk)
         }
 
+        /// Wrap a device handle that was opened elsewhere (for example one a
+        /// privileged broker duplicated into this process), restricted to the
+        /// `[offset, offset+length)` byte range.
+        pub fn from_file(file: std::fs::File, offset: u64, length: u64, writable: bool) -> Self {
+            Self {
+                file,
+                offset,
+                length,
+                writable,
+            }
+        }
+
+        /// Size of a device handle that was opened elsewhere.
+        pub fn file_length(file: &std::fs::File) -> io::Result<u64> {
+            super::device_length(file)
+        }
+
         /// Ask the volume to be dismounted and locked so no other process can
         /// touch it while we have it mounted read/write.
         fn lock_volume(&mut self) -> io::Result<()> {
@@ -595,20 +612,10 @@ mod windows_impl {
         }
 
         pub fn device_length(device: &str) -> io::Result<u64> {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::GetFileSizeEx;
-            use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
-            let file = OpenOptions::new()
-                .access_mode(FILE_READ_ATTRIBUTES)
-                .open(device)?;
-            let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
-            let mut size: i64 = 0;
-            // SAFETY: handle is valid, `size` is a valid out pointer.
-            let ok = unsafe { GetFileSizeEx(handle, &mut size) };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(size as u64)
+            // GetFileSizeEx fails with ERROR_INVALID_FUNCTION on a device
+            // handle; IOCTL_DISK_GET_LENGTH_INFO needs read access.
+            let file = OpenOptions::new().read(true).open(device)?;
+            super::device_length(&file)
         }
     }
 

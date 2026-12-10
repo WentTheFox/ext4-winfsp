@@ -72,12 +72,17 @@ struct SourceArgs {
     image: Option<PathBuf>,
 
     /// Physical disk number (as shown by `ext4win list`).
-    #[arg(long, conflicts_with = "image", value_name = "N")]
+    #[arg(long, value_name = "N")]
     disk: Option<u32>,
 
     /// Partition number on the disk (or inside an image).
     #[arg(long, value_name = "P")]
     partition: Option<u32>,
+
+    /// Get the raw disk handle from the privileged `ext4win-broker` instead of
+    /// opening it directly, so no administrator rights are needed here.
+    #[arg(long, requires = "disk")]
+    broker: bool,
 }
 
 impl SourceArgs {
@@ -122,6 +127,31 @@ impl SourceArgs {
         let partition = self
             .partition
             .context("--partition is required with --disk")?;
+        if self.broker {
+            let handle = broker_open(disk, write)?;
+            let length = DiskBackend::file_length(&handle)
+                .with_context(|| format!("cannot query {device} through the broker"))?;
+            let mut table = DiskBackend::from_file(
+                handle
+                    .try_clone()
+                    .context("cannot duplicate the broker handle")?,
+                0,
+                length,
+                false,
+            );
+            let (kind, parts) = ext4fs::parttab::parse(&mut table)
+                .with_context(|| format!("cannot read the partition table of {device}"))?;
+            let part = parts
+                .iter()
+                .find(|p| p.number == partition)
+                .with_context(|| format!("{device} has no partition {partition} ({kind:?})"))?;
+            return Ok(Box::new(DiskBackend::from_file(
+                handle,
+                part.offset,
+                part.size,
+                write,
+            )));
+        }
         let length = DiskBackend::device_length(&device)
             .with_context(|| format!("cannot query {device} (are you an administrator?)"))?;
         let mut table = DiskBackend::open(&device, 0, length, false, false)
@@ -173,24 +203,62 @@ fn main() -> Result<()> {
         Command::Info(args) => cmd_info(&args),
         Command::List => cmd_list(),
         Command::Mount {
-            source,
-            mountpoint,
+            mut source,
+            mut mountpoint,
             ro,
             hide_dotfiles,
             uid,
             gid,
-        } => cmd_mount(
-            &source,
-            mountpoint
-                .as_deref()
-                .context("mount needs a drive letter or directory")?,
-            ro,
-            hide_dotfiles,
-            uid,
-            gid,
-        ),
+        } => {
+            // `mount --disk 2 --partition 2 H:` has no image path, so clap
+            // hands the lone positional to `image`; it is the mount point.
+            if source.disk.is_some() && mountpoint.is_none() {
+                if let Some(image) = source.image.take() {
+                    mountpoint = Some(image.to_string_lossy().into_owned());
+                }
+            }
+            cmd_mount(
+                &source,
+                mountpoint
+                    .as_deref()
+                    .context("mount needs a drive letter or directory")?,
+                ro,
+                hide_dotfiles,
+                uid,
+                gid,
+            )
+        }
         Command::Unmount { pid } => cmd_unmount(pid),
     }
+}
+
+/// Ask the privileged broker for a handle to `\\.\PhysicalDrive<disk>`.  The
+/// reply carries the handle's value inside this process.
+fn broker_open(disk: u32, write: bool) -> Result<std::fs::File> {
+    use std::io::{Read, Write};
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(r"\\.\pipe\ext4win-broker")
+        .context("cannot reach ext4win-broker (is it running?)")?;
+    let mode = if write { "rw" } else { "ro" };
+    pipe.write_all(format!("OPEN {disk} {mode}\n").as_bytes())?;
+    let mut reply = String::new();
+    pipe.read_to_string(&mut reply)?;
+    let reply = reply.trim();
+    let Some(rest) = reply.strip_prefix("OK ") else {
+        bail!("broker refused: {reply}");
+    };
+    let value: usize = rest
+        .split_whitespace()
+        .next()
+        .and_then(|v| v.parse().ok())
+        .context("malformed broker reply")?;
+    // SAFETY: the broker duplicated this handle into our process and told us
+    // its value; nothing else in the process owns it.
+    Ok(unsafe { std::fs::File::from_raw_handle(value as RawHandle) })
 }
 
 fn cmd_info(args: &SourceArgs) -> Result<()> {
