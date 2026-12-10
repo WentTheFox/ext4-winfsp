@@ -636,7 +636,47 @@ mod windows_impl {
                 return Ok(0);
             }
             let n = buf.len().min((self.length - offset) as usize);
-            self.file.seek_write(&buf[..n], self.offset + offset)
+            // Raw devices only accept whole-sector writes.  The superblock sits
+            // at byte 1024, so a sub-sector write must read the sectors around
+            // it, patch them, and write them back.  4 KiB covers both 512 and
+            // 4096-byte sectors.
+            const ALIGN: u64 = 4096;
+            let (abs, len) = (self.offset + offset, n as u64);
+            if abs % ALIGN == 0 && len % ALIGN == 0 {
+                return self.file.seek_write(&buf[..n], abs);
+            }
+            let start = abs - abs % ALIGN;
+            let end = (abs + len).div_ceil(ALIGN) * ALIGN;
+            let device_end = self.offset + self.length;
+            if end > device_end - device_end % ALIGN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unaligned write reaches the unaligned end of the device",
+                ));
+            }
+            let mut block = vec![0u8; (end - start) as usize];
+            let mut got = 0;
+            while got < block.len() {
+                match self.file.seek_read(&mut block[got..], start + got as u64)? {
+                    0 => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "device ended during a read-modify-write",
+                        ))
+                    }
+                    k => got += k,
+                }
+            }
+            let skip = (abs - start) as usize;
+            block[skip..skip + n].copy_from_slice(&buf[..n]);
+            let mut done = 0;
+            while done < block.len() {
+                match self.file.seek_write(&block[done..], start + done as u64)? {
+                    0 => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                    k => done += k,
+                }
+            }
+            Ok(n)
         }
 
         fn size(&self) -> u64 {
