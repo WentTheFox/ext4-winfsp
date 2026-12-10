@@ -14,9 +14,27 @@ if (-not $env:RUNNER_TEMP) { $log = Join-Path $env:TEMP 'ext4win-install.log' }
 
 function Assert($cond, $msg) { if (-not $cond) { throw "FAILED: $msg" } else { Write-Host "ok: $msg" } }
 
+# Run a program and wait for *it* (not its descendants, which is what
+# Start-Process -Wait does) with a time limit; on a hang, say what is running.
+function Invoke-Timed($File, $Arguments, $Seconds, $Label) {
+    $proc = Start-Process $File -ArgumentList $Arguments -PassThru
+    if (-not $proc.WaitForExit($Seconds * 1000)) {
+        Write-Host "--- $Label did not finish in $Seconds s; processes:"
+        Get-CimInstance Win32_Process |
+            Where-Object { $_.Name -match 'unins|_iu|_unin|setup|msiexec|ext4win|sc\.exe' } |
+            ForEach-Object { Write-Host ("  {0} {1} {2}" -f $_.ProcessId, $_.Name, $_.CommandLine) }
+        foreach ($f in $log, "$log.uninstall") {
+            if (Test-Path $f) { Write-Host "--- tail of $f"; Get-Content $f -Tail 40 }
+        }
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        throw "FAILED: $Label hung"
+    }
+    return $proc.ExitCode
+}
+
 Write-Host '--- install'
-$p = Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
-if ($p.ExitCode -ne 0) { Get-Content $log -Tail 40; throw "installer exit code $($p.ExitCode)" }
+$code = Invoke-Timed $Setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log") 300 'install'
+if ($code -ne 0) { Get-Content $log -Tail 40; throw "installer exit code $code" }
 
 Assert (Test-Path "$dir\ext4win.exe") 'ext4win.exe installed'
 Assert (Test-Path "$dir\ext4win-broker.exe") 'ext4win-broker.exe installed'
@@ -43,8 +61,8 @@ Assert ($out -match 'system volume') "broker refuses the system disk ($($out.Tri
 Write-Host '--- uninstall'
 $unins = Get-ChildItem "$dir\unins*.exe" | Select-Object -First 1
 Assert ($null -ne $unins) 'uninstaller present'
-$p = Start-Process $unins.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
-Assert ($p.ExitCode -eq 0) 'uninstaller exit code 0'
+$code = Invoke-Timed $unins.FullName @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log.uninstall") 180 'uninstall'
+Assert ($code -eq 0) 'uninstaller exit code 0'
 # The uninstaller re-launches itself from a temp copy; give it a moment to finish.
 $deadline = (Get-Date).AddSeconds(60)
 while ((Test-Path "$dir\ext4win.exe") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
@@ -57,12 +75,12 @@ Assert (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\WinFsp') 'WinFsp left in place (ot
 
 # Second cycle: a silent uninstall that opts in to removing WinFsp as well.
 Write-Host '--- reinstall, then uninstall with /REMOVEWINFSP'
-$p = Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log" -Wait -PassThru
-Assert ($p.ExitCode -eq 0) 'reinstall over an existing WinFsp succeeds'
+$code = Invoke-Timed $Setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log") 300 'reinstall'
+Assert ($code -eq 0) 'reinstall over an existing WinFsp succeeds'
 Assert (Test-Path "$dir\ext4win.exe") 'ext4win.exe reinstalled'
 $unins = Get-ChildItem "$dir\unins*.exe" | Select-Object -First 1
-$p = Start-Process $unins.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/REMOVEWINFSP' -Wait -PassThru
-Assert ($p.ExitCode -eq 0) 'uninstaller with /REMOVEWINFSP exit code 0'
+$code = Invoke-Timed $unins.FullName @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/REMOVEWINFSP', "/LOG=$log.uninstall") 300 'uninstall with /REMOVEWINFSP'
+Assert ($code -eq 0) 'uninstaller with /REMOVEWINFSP exit code 0'
 $deadline = (Get-Date).AddSeconds(120)
 while (((Test-Path "$dir\ext4win.exe") -or (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\WinFsp')) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
 Assert (-not (Test-Path "$dir\ext4win.exe")) 'ext4win.exe removed (second cycle)'
