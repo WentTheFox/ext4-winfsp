@@ -102,8 +102,8 @@ the installed driver.
 
 Windows assigns the partition's own drive letter to the *raw* volume, and an
 ext4 filesystem cannot be mounted on a letter that is already taken. To make
-the ext4 filesystem itself appear as `G:` (clickable in Explorer, like a system
-drive), free the letter once, from an elevated prompt:
+the ext4 filesystem itself appear on a drive letter (say `G:`, clickable in
+Explorer, like a system drive), free the letter once, from an elevated prompt:
 
 ```powershell
 Set-Partition -DiskNumber 3 -PartitionNumber 1 -NoDefaultDriveLetter $true
