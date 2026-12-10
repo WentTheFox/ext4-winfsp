@@ -298,9 +298,15 @@ impl Inode {
 
     pub fn set_uses_extents(&mut self) {
         self.set_flags(self.flags() | sys::EXT4_EXTENTS_FL);
-        // The extent tree header must be zeroed for a fresh inode.
+        // A fresh inode needs an empty but valid extent header in i_block
+        // (magic 0xF30A, 0 entries, room for 4, depth 0, generation 0).
+        // All zeros is not valid: e2fsck reports "corrupt extent header" for
+        // files that never got a block.  Words are little-endian on disk.
         unsafe {
-            self.raw_mut().i_block = [0; 15];
+            let mut blk = [0u32; 15];
+            blk[0] = u32::to_le(0xF30A);
+            blk[1] = u32::to_le(4);
+            self.raw_mut().i_block = blk;
         }
     }
 

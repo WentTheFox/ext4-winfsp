@@ -571,14 +571,24 @@ impl FileSystemContext for Driver {
         &self,
         context: &Self::FileContext,
         new_size: u64,
-        _set_allocation_size: bool,
+        set_allocation_size: bool,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
         if self.read_only {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
         let mut fs = FsGuard::new(self.fs.lock().unwrap());
-        fs.truncate(context.ino, new_size)?;
+        // An allocation size is only a reservation: it may shrink the file
+        // but must never grow it (Windows rounds it up to the cluster size,
+        // which would otherwise inflate the file to a block multiple).
+        let resize = if set_allocation_size {
+            new_size < fs.read_inode(context.ino)?.size()
+        } else {
+            true
+        };
+        if resize {
+            fs.truncate(context.ino, new_size)?;
+        }
         let inode = fs.read_inode(context.ino)?;
         map::fill_file_info(
             file_info,

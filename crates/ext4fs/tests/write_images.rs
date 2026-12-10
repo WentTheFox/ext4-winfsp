@@ -210,6 +210,30 @@ fn write_script_and_fsck() {
     }
 }
 
+/// A file that never receives data must still carry a valid (empty) extent
+/// header; all zeros makes e2fsck report "corrupt extent header".
+#[test]
+fn empty_files_have_a_valid_extent_header() {
+    let Some(src) = image("default.img") else {
+        eprintln!("skipping: default.img not generated");
+        return;
+    };
+    let dir = TempDir::new().unwrap();
+    let work = fresh_copy(&src, &dir, "work.img");
+    {
+        let mut fs = open_rw(&work);
+        let empty = write_file(&mut fs, 2, b"empty.bin", b"");
+        // Also: data written, then truncated back to nothing.
+        let shrunk = write_file(&mut fs, 2, b"shrunk.bin", &[7u8; 10_000]);
+        fs.truncate(shrunk, 0).unwrap();
+        assert_eq!(fs.read_inode(empty).unwrap().size(), 0);
+        assert_eq!(fs.read_inode(shrunk).unwrap().size(), 0);
+        fs.flush().unwrap();
+    }
+    // fsck() fails the test if e2fsck finds any error.
+    fsck(&work);
+}
+
 #[test]
 fn write_on_several_feature_sets() {
     for name in [
