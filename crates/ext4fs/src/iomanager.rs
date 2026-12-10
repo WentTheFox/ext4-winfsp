@@ -172,6 +172,128 @@ impl ReadCache {
     }
 }
 
+/// Recently read blocks, so metadata is read from the device once.
+///
+/// The read-ahead window above holds one contiguous run, which suits streaming
+/// a file but not walking a tree: resolving a deep path touches a directory
+/// block and an inode block per component, all in different places, and each
+/// miss is a device read (about a millisecond on a USB stick).  Measured on a
+/// real system, a file in a deep directory cost 72 device reads and 1 MB of
+/// traffic before this cache existed.
+///
+/// Only small random reads are remembered (what metadata looks like); big
+/// streaming reads would just push the useful blocks out.  Every device write
+/// evicts the blocks it covers, so a hit is always current.
+struct BlockCache {
+    map: std::collections::HashMap<u64, CachedBlock>,
+    tick: u64,
+    max_blocks: usize,
+}
+
+struct CachedBlock {
+    data: Box<[u8]>,
+    stamp: u64,
+}
+
+impl BlockCache {
+    /// Memory budget for remembered blocks.
+    const BYTES: u64 = 64 << 20;
+    /// Reads larger than this many blocks are streaming, not metadata.
+    const MAX_READ_BLOCKS: u64 = 16;
+    /// Reads of at most this many blocks are widened to a whole chunk.
+    const WIDEN_BELOW_BLOCKS: u64 = 2;
+    /// Size of that chunk.
+    const CHUNK_BYTES: u64 = 32 << 10;
+
+    fn new() -> Self {
+        BlockCache {
+            map: std::collections::HashMap::new(),
+            tick: 0,
+            max_blocks: 0,
+        }
+    }
+
+    /// Serve `buf` from the cache if every block it touches is present.
+    fn read(&mut self, bs: u64, offset: u64, buf: &mut [u8]) -> bool {
+        if self.map.is_empty() || buf.is_empty() {
+            return false;
+        }
+        let first = offset / bs;
+        let last = (offset + buf.len() as u64).div_ceil(bs);
+        if last - first > Self::MAX_READ_BLOCKS || (first..last).any(|b| !self.map.contains_key(&b))
+        {
+            return false;
+        }
+        self.tick += 1;
+        let mut done = 0usize;
+        for b in first..last {
+            let skip = if b == first {
+                (offset % bs) as usize
+            } else {
+                0
+            };
+            let n = (bs as usize - skip).min(buf.len() - done);
+            let e = self.map.get_mut(&b).expect("checked above");
+            e.stamp = self.tick;
+            buf[done..done + n].copy_from_slice(&e.data[skip..skip + n]);
+            done += n;
+        }
+        true
+    }
+
+    /// Remember the blocks of a freshly read range, if it looks like metadata.
+    fn remember_read(&mut self, bs: u64, first_block: u64, data: &[u8]) {
+        let blocks = data.len() as u64 / bs;
+        if blocks == 0 || blocks > Self::CHUNK_BYTES / bs.min(Self::CHUNK_BYTES) {
+            return;
+        }
+        if self.max_blocks == 0 {
+            self.max_blocks = ((Self::BYTES / bs) as usize).max(16);
+        }
+        if self.map.len() + blocks as usize > self.max_blocks {
+            self.evict_oldest();
+        }
+        self.tick += 1;
+        for i in 0..blocks {
+            let at = (i * bs) as usize;
+            self.map.insert(
+                first_block + i,
+                CachedBlock {
+                    data: data[at..at + bs as usize].into(),
+                    stamp: self.tick,
+                },
+            );
+        }
+    }
+
+    /// Drop the least recently used eighth of the cache.
+    fn evict_oldest(&mut self) {
+        let mut stamps: Vec<u64> = self.map.values().map(|e| e.stamp).collect();
+        stamps.sort_unstable();
+        let cut = stamps[stamps.len() / 8];
+        self.map.retain(|_, e| e.stamp > cut);
+    }
+
+    fn evict_range(&mut self, bs: u64, offset: u64, len: u64) {
+        if self.map.is_empty() || len == 0 || bs == 0 {
+            return;
+        }
+        let first = offset / bs;
+        let last = (offset + len).div_ceil(bs);
+        if last - first > self.map.len() as u64 {
+            self.map.retain(|b, _| *b < first || *b >= last);
+        } else {
+            for b in first..last {
+                self.map.remove(&b);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+}
+
 /// Where the filesystem's own metadata lives, so a write issued while file
 /// contents are being written can still be recognised as metadata and go
 /// through the journal.
@@ -289,6 +411,7 @@ struct ChannelState {
     /// not be used.
     metadata: Option<std::sync::Arc<MetadataMap>>,
     read_cache: ReadCache,
+    block_cache: BlockCache,
     /// Last content we know to be on disk for a block, so `finish_transaction`
     /// can tell whether libext2fs really changed a block without re-reading
     /// it.  libext2fs rewrites every initialised bitmap on each flush, and a
@@ -339,6 +462,9 @@ impl ChannelState {
     /// Read through the read-ahead window, refilling it on a miss.
     fn read_prefetched(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let bs = self.block_size as u64;
+        if self.block_cache.read(bs, offset, buf) {
+            return Ok(());
+        }
         let first = offset / bs;
         let last = (offset + buf.len() as u64).div_ceil(bs);
         let window_end = self.read_cache.start + self.read_cache.blocks;
@@ -349,23 +475,33 @@ impl ChannelState {
             return Ok(());
         }
 
-        // Size the new window: keep doubling while the caller walks forward,
-        // otherwise fetch just what was asked for.
+        // Size the new window: keep doubling while the caller walks forward;
+        // a small random read (an inode or directory block) is widened to the
+        // aligned chunk around it, because one device seek costs the same for
+        // 4 KiB or 32 KiB and its neighbours are likely wanted next (the
+        // inodes of a directory's entries sit side by side); anything else
+        // fetches just what was asked for.
         let wanted = last - first;
         let sequential = self.read_cache.blocks > 0 && first == window_end;
         let max_blocks = (ReadCache::MAX_BYTES / bs).max(1);
-        let blocks = if sequential {
-            (self.read_cache.blocks * 2)
+        let device_blocks = self.backend.size() / bs;
+        let (start, blocks) = if sequential {
+            let n = (self.read_cache.blocks * 2)
                 .max(ReadCache::MIN_PREFETCH)
                 .min(max_blocks)
+                .max(wanted);
+            (first, n)
+        } else if wanted <= BlockCache::WIDEN_BELOW_BLOCKS {
+            let chunk = (BlockCache::CHUNK_BYTES / bs).max(wanted);
+            let start = first - first % chunk;
+            let end = (start + chunk).max(last).min(device_blocks);
+            (start, end.saturating_sub(start))
         } else {
-            wanted
+            (first, wanted)
         };
-        let blocks = blocks.max(wanted).max(1);
         // Never read past the end of the device.
-        let device_blocks = self.backend.size() / bs;
-        let blocks = blocks.min(device_blocks.saturating_sub(first)).max(1);
-        if blocks < wanted {
+        let blocks = blocks.min(device_blocks.saturating_sub(start));
+        if start + blocks < last {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "read crosses the end of the device",
@@ -376,16 +512,40 @@ impl ChannelState {
         self.read_cache.blocks = 0;
         self.read_cache.buf.resize(len, 0);
         let mut window = std::mem::take(&mut self.read_cache.buf);
-        let result = self.backend.read_exact_at(first * bs, &mut window);
+        let result = self.backend.read_exact_at(start * bs, &mut window);
         self.read_cache.buf = window;
         result?;
         // Only publish the window once the read actually succeeded.
-        self.read_cache.start = first;
+        self.read_cache.start = start;
         self.read_cache.blocks = blocks;
 
-        let base = 0; // the window starts at `first`
+        let base = ((first - start) * bs) as usize;
         let skip = (offset % bs) as usize;
         buf.copy_from_slice(&self.read_cache.buf[base + skip..base + skip + buf.len()]);
+        // Remember small random reads (not sequential read-ahead).
+        if !sequential && wanted <= BlockCache::MAX_READ_BLOCKS {
+            let kept = if wanted <= BlockCache::WIDEN_BELOW_BLOCKS {
+                blocks
+            } else {
+                wanted
+            };
+            let from = if wanted <= BlockCache::WIDEN_BELOW_BLOCKS {
+                0
+            } else {
+                base
+            };
+            let first_kept = if wanted <= BlockCache::WIDEN_BELOW_BLOCKS {
+                start
+            } else {
+                first
+            };
+            let bytes = (kept * bs) as usize;
+            self.block_cache.remember_read(
+                bs,
+                first_kept,
+                &self.read_cache.buf[from..from + bytes],
+            );
+        }
         Ok(())
     }
 
@@ -413,6 +573,8 @@ impl ChannelState {
         // stale; dropping the whole window on every write would defeat
         // read-ahead whenever reads and writes interleave (a file copy).
         self.invalidate_read_cache(offset, buf.len() as u64);
+        self.block_cache
+            .evict_range(self.block_size as u64, offset, buf.len() as u64);
         let is_data = self.data_depth > 0;
         match (&mut self.transaction, self.block_size) {
             (Some(tx), bs) if bs != 0 => {
@@ -456,6 +618,9 @@ impl ChannelState {
         // prefetched block may be served from the old contents afterwards.
         self.read_cache.clear();
         let bs = self.block_size as u64;
+        for block in tx.blocks.keys() {
+            self.block_cache.evict_range(bs, block * bs, bs);
+        }
         let mut direct: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut changed: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut on_disk = Vec::new();
@@ -592,6 +757,7 @@ unsafe extern "C" fn io_open(
         freed_since_commit: false,
         metadata: None,
         read_cache: ReadCache::default(),
+        block_cache: BlockCache::new(),
         shadow: std::collections::HashMap::new(),
         crash_after_commit: false,
     });
@@ -931,6 +1097,7 @@ pub unsafe fn empty_journal(fs: sys::ext2_filsys) -> io::Result<()> {
     match state_of(fs) {
         Some(state) => {
             state.read_cache.clear();
+            state.block_cache.clear();
             match &mut state.journal {
                 Some(journal) => journal.mark_empty(&mut *state.backend),
                 None => Ok(()),
@@ -1030,6 +1197,9 @@ pub unsafe fn write_raw(fs: sys::ext2_filsys, block: u64, buf: &[u8]) -> io::Res
     };
     let bs = state.block_size as u64;
     state.invalidate_read_cache(block * bs, buf.len() as u64);
+    state
+        .block_cache
+        .evict_range(bs, block * bs, buf.len() as u64);
     // Keep the shadow honest: a later transaction that writes this block must
     // not be compared against a stale copy.
     if buf.len() as u64 == bs {

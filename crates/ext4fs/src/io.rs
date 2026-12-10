@@ -691,3 +691,73 @@ mod tests {
         assert_eq!(whole[1074..], data[1074..]);
     }
 }
+
+/// Counters for what a filesystem asks of its device and what clients ask of
+/// the filesystem.  All fields only ever grow; take two snapshots to get a
+/// rate.  Used by `ext4win mount` when `EXT4WIN_STATS` is set.
+#[derive(Default)]
+pub struct IoStats {
+    pub device_reads: std::sync::atomic::AtomicU64,
+    pub device_read_bytes: std::sync::atomic::AtomicU64,
+    pub device_read_nanos: std::sync::atomic::AtomicU64,
+    pub device_writes: std::sync::atomic::AtomicU64,
+    pub device_write_bytes: std::sync::atomic::AtomicU64,
+    /// Read requests that reached the driver (what Windows asked for).
+    pub client_reads: std::sync::atomic::AtomicU64,
+    pub client_read_bytes: std::sync::atomic::AtomicU64,
+    pub opens: std::sync::atomic::AtomicU64,
+    pub dir_listings: std::sync::atomic::AtomicU64,
+    /// Calls to get_security_by_name, and the time spent inside the handlers.
+    pub security_calls: std::sync::atomic::AtomicU64,
+    pub security_nanos: std::sync::atomic::AtomicU64,
+    pub open_nanos: std::sync::atomic::AtomicU64,
+    pub read_nanos: std::sync::atomic::AtomicU64,
+    /// Time requests spent waiting for the filesystem lock.
+    pub lock_wait_nanos: std::sync::atomic::AtomicU64,
+    pub cleanups: std::sync::atomic::AtomicU64,
+}
+
+/// A backend that counts its traffic into an [`IoStats`].
+pub struct StatsBackend {
+    inner: Box<dyn Backend>,
+    stats: std::sync::Arc<IoStats>,
+}
+
+impl StatsBackend {
+    pub fn new(inner: Box<dyn Backend>, stats: std::sync::Arc<IoStats>) -> Self {
+        Self { inner, stats }
+    }
+}
+
+impl Backend for StatsBackend {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let t = std::time::Instant::now();
+        let r = self.inner.read_at(offset, buf);
+        self.stats.device_reads.fetch_add(1, Relaxed);
+        self.stats
+            .device_read_bytes
+            .fetch_add(buf.len() as u64, Relaxed);
+        self.stats
+            .device_read_nanos
+            .fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        r
+    }
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.stats.device_writes.fetch_add(1, Relaxed);
+        self.stats
+            .device_write_bytes
+            .fetch_add(buf.len() as u64, Relaxed);
+        self.inner.write_at(offset, buf)
+    }
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+}

@@ -72,6 +72,23 @@ fn ext4fs_err(v: u32) -> ext2fs_sys::errcode_t {
 
 /// A locked `Fs` that converts engine errors to WinFsp errors at the call
 /// site, so the trait implementation can use `?` normally.
+/// Adds the time since creation to a counter when dropped.
+struct Timed<'a> {
+    start: std::time::Instant,
+    target: Option<&'a std::sync::atomic::AtomicU64>,
+}
+
+impl Drop for Timed<'_> {
+    fn drop(&mut self) {
+        if let Some(t) = self.target {
+            t.fetch_add(
+                self.start.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+}
+
 struct FsGuard<'a>(MutexGuard<'a, Fs>);
 
 impl<'a> FsGuard<'a> {
@@ -171,6 +188,7 @@ pub struct Driver {
     uid: u32,
     gid: u32,
     read_only: bool,
+    stats: Option<std::sync::Arc<ext4fs::IoStats>>,
 }
 
 impl Driver {
@@ -182,6 +200,35 @@ impl Driver {
             uid,
             gid,
             read_only,
+            stats: None,
+        }
+    }
+
+    /// Count client requests into `stats` (see `EXT4WIN_STATS`).
+    pub fn with_stats(mut self, stats: std::sync::Arc<ext4fs::IoStats>) -> Self {
+        self.stats = Some(stats);
+        self
+    }
+
+    /// Lock the filesystem, recording how long the lock took to get.
+    fn lock_fs(&self) -> MutexGuard<'_, Fs> {
+        match &self.stats {
+            None => self.fs.lock().unwrap(),
+            Some(s) => {
+                let t = std::time::Instant::now();
+                let g = self.fs.lock().unwrap();
+                s.lock_wait_nanos.fetch_add(
+                    t.elapsed().as_nanos() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                g
+            }
+        }
+    }
+
+    fn count(&self, f: impl FnOnce(&ext4fs::IoStats)) {
+        if let Some(s) = &self.stats {
+            f(s);
         }
     }
 
@@ -237,7 +284,15 @@ impl FileSystemContext for Driver {
         _security_descriptor: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> winfsp::Result<FileSecurity> {
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        self.count(|s| {
+            s.security_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        let _timed = Timed {
+            start: std::time::Instant::now(),
+            target: self.stats.as_ref().map(|s| &s.security_nanos),
+        };
+        let mut fs = FsGuard::new(self.lock_fs());
         let components = map::path_to_components(file_name);
         let ino = self.resolve_components(&mut fs, &components)?;
         let name = components.last().cloned().unwrap_or_default();
@@ -258,7 +313,14 @@ impl FileSystemContext for Driver {
         _granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        self.count(|s| {
+            s.opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        let _timed = Timed {
+            start: std::time::Instant::now(),
+            target: self.stats.as_ref().map(|s| &s.open_nanos),
+        };
+        let mut fs = FsGuard::new(self.lock_fs());
         let components = map::path_to_components(file_name);
         let ino = self.resolve_components(&mut fs, &components)?;
         let name = components.last().cloned().unwrap_or_default();
@@ -289,7 +351,7 @@ impl FileSystemContext for Driver {
         if self.read_only {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         let (parent, name) = self.split_parent(&mut fs, file_name)?;
         // WinFsp's FSD resolves an existing name with `Open`; `Create` is only
         // sent for a name that does not exist.  Treat a hit here as a lost
@@ -334,10 +396,14 @@ impl FileSystemContext for Driver {
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+        self.count(|s| {
+            s.cleanups
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
         const FSP_CLEANUP_DELETE: u32 = 0x01;
         let delete = flags & FSP_CLEANUP_DELETE != 0 || context.delete.load(Ordering::SeqCst);
         if delete && !context.deleted.swap(true, Ordering::SeqCst) {
-            let mut fs = FsGuard::new(self.fs.lock().unwrap());
+            let mut fs = FsGuard::new(self.lock_fs());
             if let Err(e) = fs.unlink(context.parent, &context.name, context.ino) {
                 tracing::warn!(
                     "cleanup: unlink {:?} failed: {e}",
@@ -350,7 +416,7 @@ impl FileSystemContext for Driver {
         // unplugging the stick) would silently lose recently closed files.
         // `flush_on_close` coalesces commits during a bulk copy.
         if !self.read_only {
-            let mut fs = FsGuard::new(self.fs.lock().unwrap());
+            let mut fs = FsGuard::new(self.lock_fs());
             if let Err(e) = fs.flush_on_close() {
                 tracing::warn!("cleanup: flush failed: {e}");
             }
@@ -362,7 +428,7 @@ impl FileSystemContext for Driver {
         context: Option<&Self::FileContext>,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         fs.flush()?;
         if let Some(ctx) = context {
             let inode = fs.read_inode(ctx.ino)?;
@@ -376,7 +442,7 @@ impl FileSystemContext for Driver {
         context: &Self::FileContext,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         let inode = fs.read_inode(context.ino)?;
         map::fill_file_info(
             file_info,
@@ -400,7 +466,7 @@ impl FileSystemContext for Driver {
         if self.read_only {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         fs.truncate(context.ino, 0)?;
         let mut inode = fs.read_inode(context.ino)?;
         // `0xFFFF_FFFF` (INVALID_FILE_ATTRIBUTES) means "do not change them".
@@ -430,8 +496,12 @@ impl FileSystemContext for Driver {
         marker: winfsp::filesystem::DirMarker,
         buffer: &mut [u8],
     ) -> winfsp::Result<u32> {
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         if marker.is_none() {
+            self.count(|s| {
+                s.dir_listings
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
             let entries: Vec<DirEntry> = fs.read_dir(context.ino)?;
             let lock = context.dir_buffer.acquire(true, None)?;
             for entry in entries {
@@ -471,7 +541,7 @@ impl FileSystemContext for Driver {
         if self.read_only {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         let (old_parent, old_name) = self.split_parent(&mut fs, file_name)?;
         let (new_parent, new_name) = self.split_parent(&mut fs, new_file_name)?;
         fs.rename(
@@ -497,7 +567,7 @@ impl FileSystemContext for Driver {
         if self.read_only {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         let mut inode = fs.read_inode(context.ino)?;
         // WinFsp sends `0xFFFF_FFFF` (INVALID_FILE_ATTRIBUTES) when the
         // attributes are untouched, and 0 for "no attributes" (FILE_ATTRIBUTE_NORMAL
@@ -557,7 +627,7 @@ impl FileSystemContext for Driver {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
         if delete_file && context.is_dir {
-            let mut fs = FsGuard::new(self.fs.lock().unwrap());
+            let mut fs = FsGuard::new(self.lock_fs());
             let children = fs.read_dir(context.ino)?;
             if !children.is_empty() {
                 return Err(nt(STATUS_DIRECTORY_NOT_EMPTY));
@@ -577,7 +647,7 @@ impl FileSystemContext for Driver {
         if self.read_only {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         // An allocation size is only a reservation: it may shrink the file
         // but must never grow it (Windows rounds it up to the cluster size,
         // which would otherwise inflate the file to a block multiple).
@@ -606,7 +676,16 @@ impl FileSystemContext for Driver {
         buffer: &mut [u8],
         offset: u64,
     ) -> winfsp::Result<u32> {
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        self.count(|s| {
+            use std::sync::atomic::Ordering::Relaxed;
+            s.client_reads.fetch_add(1, Relaxed);
+            s.client_read_bytes.fetch_add(buffer.len() as u64, Relaxed);
+        });
+        let _timed = Timed {
+            start: std::time::Instant::now(),
+            target: self.stats.as_ref().map(|s| &s.read_nanos),
+        };
+        let mut fs = FsGuard::new(self.lock_fs());
         let mut file = fs.open_file(context.ino, false)?;
         let n = file.read_at(offset, buffer).map_err(fsp_err)?;
         Ok(n as u32)
@@ -624,7 +703,7 @@ impl FileSystemContext for Driver {
         if self.read_only {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         let offset = if write_to_eof {
             fs.read_inode(context.ino)?.size()
         } else {
@@ -645,7 +724,7 @@ impl FileSystemContext for Driver {
     }
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> winfsp::Result<()> {
-        let fs = FsGuard::new(self.fs.lock().unwrap());
+        let fs = FsGuard::new(self.lock_fs());
         let (blocks, free, inodes, free_inodes) = fs.statfs();
         let _ = (inodes, free_inodes);
         let bs = fs.block_size() as u64;
@@ -661,7 +740,7 @@ impl FileSystemContext for Driver {
         _is_directory: bool,
         buffer: &mut [u8],
     ) -> winfsp::Result<u64> {
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         let components = map::path_to_components(file_name);
         let ino = self.resolve_components(&mut fs, &components)?;
         let target = fs.readlink(ino)?;
@@ -679,7 +758,7 @@ impl FileSystemContext for Driver {
         _file_name: &U16CStr,
         buffer: &mut [u8],
     ) -> winfsp::Result<u64> {
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         let target = fs.readlink(context.ino)?;
         let data = map::symlink_reparse_buffer(&target);
         if buffer.len() < data.len() {
@@ -699,7 +778,7 @@ impl FileSystemContext for Driver {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
         let target = reparse_target(Some(buffer))?;
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         // Replace the placeholder regular file with a symlink.
         let _ = fs.unlink(context.parent, &context.name, context.ino);
         fs.symlink(context.parent, &context.name, &target)?;
@@ -715,7 +794,7 @@ impl FileSystemContext for Driver {
         if self.read_only {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let mut fs = FsGuard::new(self.fs.lock().unwrap());
+        let mut fs = FsGuard::new(self.lock_fs());
         fs.unlink(context.parent, &context.name, context.ino)?;
         Ok(())
     }

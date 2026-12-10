@@ -17,7 +17,7 @@ pub mod superblock;
 pub use error::{Error, Result};
 pub use fs::{DirEntry, Ext2File, Fs, MountDecision, MountOptions};
 pub use inode::{Inode, Timestamp};
-pub use io::{Backend, FileBackend, MemBackend, SliceBackend};
+pub use io::{Backend, FileBackend, IoStats, MemBackend, SliceBackend, StatsBackend};
 pub use parttab::{Partition, TableKind};
 pub use superblock::Superblock;
 

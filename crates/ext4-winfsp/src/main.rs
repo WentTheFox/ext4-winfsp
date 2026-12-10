@@ -420,6 +420,57 @@ fn cmd_list() -> Result<()> {
     Ok(())
 }
 
+/// Print the change in `stats` every `secs` seconds, on stderr.
+fn spawn_stats_reporter(stats: std::sync::Arc<ext4fs::IoStats>, secs: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    std::thread::spawn(move || {
+        let mut last = [0u64; 15];
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            let now = [
+                stats.device_reads.load(Relaxed),
+                stats.device_read_bytes.load(Relaxed),
+                stats.device_read_nanos.load(Relaxed),
+                stats.device_writes.load(Relaxed),
+                stats.device_write_bytes.load(Relaxed),
+                stats.client_reads.load(Relaxed),
+                stats.client_read_bytes.load(Relaxed),
+                stats.opens.load(Relaxed),
+                stats.dir_listings.load(Relaxed),
+                stats.security_calls.load(Relaxed),
+                stats.security_nanos.load(Relaxed),
+                stats.open_nanos.load(Relaxed),
+                stats.read_nanos.load(Relaxed),
+                stats.lock_wait_nanos.load(Relaxed),
+                stats.cleanups.load(Relaxed),
+            ];
+            let d: Vec<u64> = now.iter().zip(last).map(|(n, l)| n - l).collect();
+            last = now;
+            if d.iter().all(|v| *v == 0) {
+                continue;
+            }
+            let us = |n: u64, c: u64| n as f64 / 1e3 / c.max(1) as f64;
+            eprintln!(
+                "stats/{secs}s: opens={} security={} cleanups={} listings={} | client reads={} ({} KB) | device reads={} ({} KB, {:.1} ms avg, {:.0}% busy) | in driver: open {:.0} us, security {:.0} us, read {:.0} us, lock wait {:.0} us/request",
+                d[7],
+                d[9],
+                d[14],
+                d[8],
+                d[5],
+                d[6] / 1024,
+                d[0],
+                d[1] / 1024,
+                d[2] as f64 / 1e6 / d[0].max(1) as f64,
+                d[2] as f64 / 1e9 / secs as f64 * 100.0,
+                us(d[11], d[7]),
+                us(d[10], d[9]),
+                us(d[12], d[5]),
+                us(d[13], d[7] + d[9] + d[5]),
+            );
+        }
+    });
+}
+
 fn cmd_mount(
     source: &SourceArgs,
     mountpoint: &str,
@@ -429,7 +480,22 @@ fn cmd_mount(
     gid: u32,
 ) -> Result<()> {
     ensure_winfsp_dll()?;
-    let backend = source.open(!read_only)?;
+    let mut backend = source.open(!read_only)?;
+    // EXT4WIN_STATS=<seconds> prints what Windows asks for and what reaches the
+    // device every that many seconds, to find out why a workload is slow.
+    let stats = std::env::var("EXT4WIN_STATS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(|secs| {
+            let stats = std::sync::Arc::new(ext4fs::IoStats::default());
+            backend = Box::new(ext4fs::StatsBackend::new(
+                std::mem::replace(&mut backend, Box::new(ext4fs::MemBackend::new(Vec::new()))),
+                stats.clone(),
+            ));
+            spawn_stats_reporter(stats.clone(), secs);
+            stats
+        });
     let fs = Fs::open(
         backend,
         MountOptions {
@@ -454,7 +520,10 @@ fn cmd_mount(
     let read_only = fs.is_read_only();
     let journaling = fs.journaling();
     let sb = fs.superblock().clone();
-    let driver = Driver::new(fs, hide_dotfiles, uid, gid);
+    let mut driver = Driver::new(fs, hide_dotfiles, uid, gid);
+    if let Some(stats) = stats {
+        driver = driver.with_stats(stats);
+    }
 
     let mut volume_params = winfsp::host::VolumeParams::new();
     volume_params
