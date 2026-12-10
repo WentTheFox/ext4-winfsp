@@ -237,6 +237,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ext4bench"
+version = "0.1.0"
+dependencies = [
+ "ext4fs",
+ "flate2",
+]
+
+[[package]]
 name = "ext4fs"
 version = "0.1.0"
 dependencies = [

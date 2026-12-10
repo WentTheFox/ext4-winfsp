@@ -1,0 +1,18 @@
+{
+  "label": "after-dircache",
+  "repeat": 5,
+  "metrics": {
+    "lookup_in_big_dir": {"seconds": 0.000510, "units": 4000, "per": "lookup", "us_per_unit": 0.13},
+    "lookup_in_small_dir": {"seconds": 0.043738, "units": 20000, "per": "lookup", "us_per_unit": 2.19},
+    "list_big_dir": {"seconds": 0.005464, "units": 20, "per": "listing", "us_per_unit": 273.21},
+    "create_empty_files": {"seconds": 0.051365, "units": 2000, "per": "create", "us_per_unit": 25.68},
+    "create_in_big_dir": {"seconds": 0.103444, "units": 1000, "per": "create", "us_per_unit": 103.44},
+    "unlink_files": {"seconds": 0.023117, "units": 2000, "per": "unlink", "us_per_unit": 11.56},
+    "rename_in_big_dir": {"seconds": 0.052459, "units": 1000, "per": "rename", "us_per_unit": 52.46},
+    "write_small_files": {"seconds": 0.031137, "units": 1000, "per": "file", "us_per_unit": 31.14},
+    "read_small_files": {"seconds": 0.001036, "units": 1000, "per": "file", "us_per_unit": 1.04},
+    "sequential_write": {"seconds": 0.082831, "units": 64, "per": "MiB", "us_per_unit": 1294.23},
+    "sequential_read": {"seconds": 0.012619, "units": 64, "per": "MiB", "us_per_unit": 197.17},
+    "mount": {"seconds": 0.000061, "units": 1, "per": "mount", "us_per_unit": 60.80}
+  }
+}

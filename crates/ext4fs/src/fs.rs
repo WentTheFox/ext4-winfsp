@@ -93,6 +93,10 @@ const EXT4_CASEFOLD_FL: u32 = 0x4000_0000;
 struct DirCache {
     maps: std::collections::HashMap<u32, std::collections::HashMap<Vec<u8>, u32>>,
     order: std::collections::VecDeque<u32>,
+    /// Directories found too small to be worth caching, so that lookups in
+    /// them skip the size check.  A directory only grows by gaining an entry,
+    /// which always goes through `add` or `forget` and ends its stay here.
+    small: std::collections::HashSet<u32>,
 }
 
 impl DirCache {
@@ -111,13 +115,26 @@ impl DirCache {
         self.order.push_back(dir);
     }
 
+    fn is_small(&self, dir: u32) -> bool {
+        self.small.contains(&dir)
+    }
+
+    fn mark_small(&mut self, dir: u32) {
+        if self.small.len() >= 4096 {
+            self.small.clear();
+        }
+        self.small.insert(dir);
+    }
+
     fn forget(&mut self, dir: u32) {
+        self.small.remove(&dir);
         if self.maps.remove(&dir).is_some() {
             self.order.retain(|d| *d != dir);
         }
     }
 
     fn add(&mut self, dir: u32, name: &[u8], ino: u32) {
+        self.small.remove(&dir);
         if let Some(m) = self.maps.get_mut(&dir) {
             m.insert(name.to_vec(), ino);
         }
@@ -669,11 +686,15 @@ impl Fs {
         if let Some(hit) = self.dir_cache.get(dir, name) {
             return Some(hit);
         }
+        if self.dir_cache.is_small(dir) {
+            return None;
+        }
         let inode = self.read_inode(dir).ok()?;
         if !inode.is_dir()
             || inode.size() < DIR_CACHE_MIN_BYTES
             || inode.flags() & EXT4_CASEFOLD_FL != 0
         {
+            self.dir_cache.mark_small(dir);
             return None;
         }
         let entries = self.read_dir(dir).ok()?;

@@ -67,3 +67,71 @@ jobs:
             dist/ext4win-setup-*.exe
             dist/ext4win-setup-*.exe.sha256
           if-no-files-found: error
+
+  # Performance is measured on every push and recorded, so a slowdown shows up
+  # as a number next to the commit that caused it.  The runs on main are kept
+  # in the `bench-history` branch (history.jsonl, one line per commit).  CI
+  # runners are shared machines, so only a big regression fails the build;
+  # smaller changes are reported in the job summary.
+  bench:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install WinFsp
+        run: choco install winfsp --yes --no-progress
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run the benchmark
+        shell: bash
+        run: |
+          cargo build --release -p ext4bench
+          ./target/release/ext4bench.exe --repeat 5 --label "$GITHUB_SHA" > bench.json
+
+      - name: Fetch the recorded history
+        shell: bash
+        run: |
+          git fetch --depth=1 origin bench-history:refs/remotes/origin/bench-history || true
+          git show origin/bench-history:history.jsonl > history.jsonl 2>/dev/null || : > history.jsonl
+          wc -l history.jsonl
+
+      - name: Compare with the previous run on main
+        shell: bash
+        run: |
+          if python scripts/bench-compare.py last history.jsonl > previous.json; then
+            {
+              echo "### Performance against the previous recorded run (us per unit, lower is better)"
+              python scripts/bench-compare.py compare previous.json bench.json --markdown
+            } >> "$GITHUB_STEP_SUMMARY"
+            python scripts/bench-compare.py compare previous.json bench.json --fail-over 100
+          else
+            echo "No history yet; this run becomes the first entry." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ github.sha }}
+          path: bench.json
+
+      - name: Record the result (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        shell: bash
+        run: |
+          python scripts/bench-compare.py record history.jsonl bench.json --commit "$GITHUB_SHA"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan bench-history-new
+          git rm -rf --quiet . 2>/dev/null || true
+          git add -f history.jsonl
+          git commit --quiet -m "Benchmark results up to ${GITHUB_SHA::7}"
+          # Keep the history linear: build on the previous tip when there is one.
+          if git rev-parse --verify --quiet origin/bench-history >/dev/null; then
+            git reset --soft origin/bench-history
+            git commit --quiet -m "Benchmark results for ${GITHUB_SHA::7}" || true
+          fi
+          git push origin HEAD:refs/heads/bench-history

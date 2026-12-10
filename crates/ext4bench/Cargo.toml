@@ -1,0 +1,13 @@
+[package]
+name = "ext4bench"
+description = "Reproducible performance measurements of the ext4fs layer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ext4fs = { workspace = true }
+flate2 = "1"
