@@ -74,6 +74,62 @@ pub struct DirEntry {
     pub file_type: u8,
 }
 
+/// Directories at least this big get their names cached after the first
+/// lookup; smaller ones are cheaper to scan than to index.
+const DIR_CACHE_MIN_BYTES: u64 = 16 * 1024;
+/// Directories kept in the name cache at once.
+const DIR_CACHE_MAX_DIRS: usize = 32;
+/// Largest directory (in entries) worth caching.
+const DIR_CACHE_MAX_ENTRIES: usize = 500_000;
+const EXT4_CASEFOLD_FL: u32 = 0x4000_0000;
+
+/// Complete name -> inode maps of recently used large directories.
+///
+/// libext2fs resolves a name by scanning the directory linearly, which made
+/// every open in a directory with thousands of entries cost milliseconds.
+/// The cache holds a directory's full listing, so a lookup is one hash probe,
+/// and every operation that changes a directory updates or drops its entry.
+#[derive(Default)]
+struct DirCache {
+    maps: std::collections::HashMap<u32, std::collections::HashMap<Vec<u8>, u32>>,
+    order: std::collections::VecDeque<u32>,
+}
+
+impl DirCache {
+    fn get(&self, dir: u32, name: &[u8]) -> Option<Option<u32>> {
+        self.maps.get(&dir).map(|m| m.get(name).copied())
+    }
+
+    fn insert_dir(&mut self, dir: u32, map: std::collections::HashMap<Vec<u8>, u32>) {
+        self.forget(dir);
+        while self.order.len() >= DIR_CACHE_MAX_DIRS {
+            if let Some(old) = self.order.pop_front() {
+                self.maps.remove(&old);
+            }
+        }
+        self.maps.insert(dir, map);
+        self.order.push_back(dir);
+    }
+
+    fn forget(&mut self, dir: u32) {
+        if self.maps.remove(&dir).is_some() {
+            self.order.retain(|d| *d != dir);
+        }
+    }
+
+    fn add(&mut self, dir: u32, name: &[u8], ino: u32) {
+        if let Some(m) = self.maps.get_mut(&dir) {
+            m.insert(name.to_vec(), ino);
+        }
+    }
+
+    fn remove(&mut self, dir: u32, name: &[u8]) {
+        if let Some(m) = self.maps.get_mut(&dir) {
+            m.remove(name);
+        }
+    }
+}
+
 /// One open filesystem.
 pub struct Fs {
     raw: sys::ext2_filsys,
@@ -92,6 +148,7 @@ pub struct Fs {
     /// When the last commit drained the device, used to coalesce the flushes
     /// that handle closes would otherwise trigger.
     last_commit: Option<std::time::Instant>,
+    dir_cache: DirCache,
 }
 
 // SAFETY: libext2fs is not thread-safe.  `Fs` is only ever accessed through
@@ -230,6 +287,7 @@ impl Fs {
             id,
             journaled: false,
             last_commit: None,
+            dir_cache: DirCache::default(),
         };
         unsafe { iomanager::set_block_size(fs.raw, blocksize) };
 
@@ -579,6 +637,9 @@ impl Fs {
         if name.is_empty() || name.len() > 255 || name.contains(&0) {
             return Err(Error::Invalid("bad name".into()));
         }
+        if let Some(found) = self.cached_lookup(dir, name) {
+            return Ok(found);
+        }
         let mut buf = vec![0u8; self.blocksize as usize];
         let mut ino: u32 = 0;
         let ec = unsafe {
@@ -597,6 +658,33 @@ impl Fs {
             check(ec)?;
             Ok(Some(ino))
         }
+    }
+
+    /// Answer a lookup from the directory name cache, building the cache for
+    /// large directories on first use.  `None` means "not cacheable, scan".
+    fn cached_lookup(&mut self, dir: u32, name: &[u8]) -> Option<Option<u32>> {
+        if name == b"." || name == b".." {
+            return None; // not part of the cached listing
+        }
+        if let Some(hit) = self.dir_cache.get(dir, name) {
+            return Some(hit);
+        }
+        let inode = self.read_inode(dir).ok()?;
+        if !inode.is_dir()
+            || inode.size() < DIR_CACHE_MIN_BYTES
+            || inode.flags() & EXT4_CASEFOLD_FL != 0
+        {
+            return None;
+        }
+        let entries = self.read_dir(dir).ok()?;
+        if entries.len() > DIR_CACHE_MAX_ENTRIES {
+            return None;
+        }
+        let map: std::collections::HashMap<Vec<u8>, u32> =
+            entries.into_iter().map(|e| (e.name, e.ino)).collect();
+        let found = map.get(name).copied();
+        self.dir_cache.insert_dir(dir, map);
+        Some(found)
     }
 
     /// Walk an absolute path (components without separators) from the root.
@@ -751,6 +839,8 @@ impl Fs {
         }
         let cname = c_name(name)?;
         let mode = sys::LINUX_S_IFDIR | (mode & 0o7777);
+        // ext2fs_mkdir links the entry itself, behind the cache's back.
+        self.dir_cache.forget(parent);
         let mut ec = unsafe { sys::ext2fs_mkdir(self.raw, parent, 0, cname.as_ptr()) };
         if ec == sys::EXT2_ET_DIR_NO_SPACE as crate::error::Errcode {
             // The parent is full (or is an inline-data directory outgrowing
@@ -781,6 +871,8 @@ impl Fs {
         }
         let cname = c_name(name)?;
         let ctarget = c_name(target)?;
+        // ext2fs_symlink links the entry itself, behind the cache's back.
+        self.dir_cache.forget(parent);
         let mut ec =
             unsafe { sys::ext2fs_symlink(self.raw, parent, 0, cname.as_ptr(), ctarget.as_ptr()) };
         if ec == sys::EXT2_ET_DIR_NO_SPACE as crate::error::Errcode {
@@ -814,6 +906,10 @@ impl Fs {
         let cname = c_name(name)?;
         let ec = unsafe { sys::ext2fs_unlink(self.raw, parent, cname.as_ptr(), ino, 0) };
         check(ec)?;
+        self.dir_cache.remove(parent, name);
+        if is_dir {
+            self.dir_cache.forget(ino);
+        }
 
         let mut inode = inode;
         let links = if is_dir {
@@ -944,6 +1040,7 @@ impl Fs {
                 0,
             ))?;
         }
+        self.dir_cache.remove(old_parent, old_name);
 
         if is_dir && old_parent != new_parent {
             self.set_dotdot(ino, new_parent)?;
@@ -1030,7 +1127,7 @@ impl Fs {
         let cname = c_name(name)?;
         let flags = (file_type & sys::EXT2FS_LINK_FT_MASK) | sys::EXT2FS_LINK_EXPAND;
         let ec = unsafe { sys::ext2fs_link(self.raw, parent, cname.as_ptr(), ino, flags as c_int) };
-        if ec == sys::EXT2_ET_DIR_NO_SPACE as crate::error::Errcode {
+        let result = if ec == sys::EXT2_ET_DIR_NO_SPACE as crate::error::Errcode {
             unsafe {
                 check(sys::ext2fs_expand_dir(self.raw, parent))?;
             }
@@ -1039,7 +1136,12 @@ impl Fs {
             check(ec)
         } else {
             check(ec)
+        };
+        match &result {
+            Ok(()) => self.dir_cache.add(parent, name, ino),
+            Err(_) => self.dir_cache.forget(parent),
         }
+        result
     }
 
     // ---- attributes --------------------------------------------------------

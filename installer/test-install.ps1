@@ -14,6 +14,16 @@ if (-not $env:RUNNER_TEMP) { $log = Join-Path $env:TEMP 'ext4win-install.log' }
 
 function Assert($cond, $msg) { if (-not $cond) { throw "FAILED: $msg" } else { Write-Host "ok: $msg" } }
 
+# Inno's uninstaller hands over to a temporary copy of itself (_unin*.tmp),
+# which deletes the files and only then does its last steps (PATH, registry).
+# The process we started has exited by then, so wait for the copy as well.
+function Wait-UninstallDone($Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ((Get-Process -Name '_unin*', 'unins*' -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+    }
+}
+
 # Run a program and wait for *it* (not its descendants, which is what
 # Start-Process -Wait does) with a time limit; on a hang, say what is running.
 function Invoke-Timed($File, $Arguments, $Seconds, $Label) {
@@ -63,9 +73,7 @@ $unins = Get-ChildItem "$dir\unins*.exe" | Select-Object -First 1
 Assert ($null -ne $unins) 'uninstaller present'
 $code = Invoke-Timed $unins.FullName @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log.uninstall") 180 'uninstall'
 Assert ($code -eq 0) 'uninstaller exit code 0'
-# The uninstaller re-launches itself from a temp copy; give it a moment to finish.
-$deadline = (Get-Date).AddSeconds(60)
-while ((Test-Path "$dir\ext4win.exe") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+Wait-UninstallDone 120
 
 Assert (-not (Test-Path "$dir\ext4win.exe")) 'ext4win.exe removed'
 Assert ($null -eq (Get-Service ext4win-broker -ErrorAction SilentlyContinue)) 'broker service removed'
@@ -81,8 +89,7 @@ Assert (Test-Path "$dir\ext4win.exe") 'ext4win.exe reinstalled'
 $unins = Get-ChildItem "$dir\unins*.exe" | Select-Object -First 1
 $code = Invoke-Timed $unins.FullName @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/REMOVEWINFSP', "/LOG=$log.uninstall") 300 'uninstall with /REMOVEWINFSP'
 Assert ($code -eq 0) 'uninstaller with /REMOVEWINFSP exit code 0'
-$deadline = (Get-Date).AddSeconds(120)
-while (((Test-Path "$dir\ext4win.exe") -or (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\WinFsp')) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+Wait-UninstallDone 180
 Assert (-not (Test-Path "$dir\ext4win.exe")) 'ext4win.exe removed (second cycle)'
 Assert (-not (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\WinFsp')) 'WinFsp removed on request'
 Write-Host 'installer test passed'
