@@ -170,11 +170,13 @@ begin
   if UninstallSwitch('/REMOVEWINFSP') then
     Result := True
   else
-    Result := MsgBox('Also uninstall WinFsp?' + #13#10#13#10 +
+    // SuppressibleMsgBox, not MsgBox: plain MsgBox ignores /SUPPRESSMSGBOXES
+    // and would wait forever, invisibly, in a /VERYSILENT uninstall.
+    Result := SuppressibleMsgBox('Also uninstall WinFsp?' + #13#10#13#10 +
       'WinFsp is the driver framework ext4win runs on. Other programs ' +
       '(for example SSHFS-Win or Cryptomator) may also use it, so it is ' +
       'normally safe to leave installed.',
-      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
 end;
 
 var
