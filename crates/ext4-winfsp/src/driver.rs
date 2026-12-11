@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use ext4fs::{DirEntry, Error as Ext4Error, Fs, Inode};
 use widestring::{U16CStr, U16CString};
 use winfsp::filesystem::{
-    DirBuffer, DirInfo, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo, VolumeInfo,
-    WideNameInfo,
+    DirBuffer, DirInfo, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo, StreamInfo,
+    VolumeInfo, WideNameInfo,
 };
 use winfsp::FspError;
 
@@ -64,6 +64,7 @@ fn fsp_err(e: Ext4Error) -> FspError {
             c if c == ext4fs_err(sys::EXT2_ET_FILE_NOT_FOUND) => nt(STATUS_OBJECT_NAME_NOT_FOUND),
             c if c == ext4fs_err(sys::EXT2_ET_DIR_EXISTS) => nt(STATUS_OBJECT_NAME_COLLISION),
             c if c == ext4fs_err(sys::EXT2_ET_RO_FILSYS) => nt(STATUS_MEDIA_WRITE_PROTECTED),
+            c if c == ext4fs_err(sys::EXT2_ET_EA_NO_SPACE) => nt(STATUS_DISK_FULL),
             c if c == ext4fs_err(sys::EXT2_ET_BLOCK_ALLOC_FAIL)
                 || c == ext4fs_err(sys::EXT2_ET_INODE_ALLOC_FAIL) =>
             {
@@ -187,6 +188,9 @@ pub struct FileContext {
     ino: u32,
     parent: u32,
     name: Vec<u8>,
+    /// The named stream this handle is open on: an ext4 extended attribute
+    /// of `ino`.  `None` for the file's own data.
+    stream: Option<Vec<u8>>,
     is_dir: bool,
     delete: AtomicBool,
     deleted: AtomicBool,
@@ -223,6 +227,78 @@ impl Driver {
     pub fn with_acl(mut self) -> Self {
         self.acl = Some(Acl::default());
         self
+    }
+
+    /// Describe an open stream: the file's times, the stream's own size.
+    fn fill_stream_info(
+        &self,
+        info: &mut FileInfo,
+        inode: &Inode,
+        ino: u32,
+        name: &[u8],
+        len: u64,
+    ) {
+        map::fill_file_info(info, inode, ino, name, false);
+        info.file_attributes = map::FILE_ATTRIBUTE_NORMAL;
+        info.file_size = len;
+        info.allocation_size = len;
+        info.hard_links = 0;
+    }
+
+    /// The value of a stream, or `STATUS_OBJECT_NAME_NOT_FOUND`.
+    fn stream_value(
+        &self,
+        fs: &mut FsGuard<'_>,
+        ino: u32,
+        stream: &[u8],
+    ) -> winfsp::Result<Vec<u8>> {
+        fs.xattr_get(ino, stream)
+            .map_err(fsp_err)?
+            .ok_or_else(|| nt(STATUS_OBJECT_NAME_NOT_FOUND))
+    }
+
+    /// Open or create `file:stream` (the file is created too if it is missing).
+    fn create_stream(
+        &self,
+        base: &U16CStr,
+        stream: Vec<u8>,
+        create_options: u32,
+        file_info: &mut OpenFileInfo,
+    ) -> winfsp::Result<FileContext> {
+        let mut fs = FsGuard::new(self.lock_fs());
+        let (parent, name) = self.split_parent(&mut fs, base)?;
+        let ino = match fs.lookup(parent, &name)? {
+            Some(ino) => ino,
+            None => fs.create_file(parent, &name, 0o644, self.uid, self.gid)?,
+        };
+        if fs.xattr_get(ino, &stream).map_err(fsp_err)?.is_some() {
+            return Err(nt(STATUS_OBJECT_NAME_COLLISION));
+        }
+        fs.0.xattr_set(ino, &stream, b"").map_err(fsp_err)?;
+        let inode = fs.read_inode(ino)?;
+        self.fill_stream_info(file_info.as_mut(), &inode, ino, &name, 0);
+        let mut ctx = self.context_for(&mut fs, ino, parent, name)?;
+        ctx.stream = Some(stream);
+        ctx.is_dir = false;
+        if create_options & FILE_DELETE_ON_CLOSE != 0 {
+            ctx.delete.store(true, Ordering::SeqCst);
+        }
+        Ok(ctx)
+    }
+
+    /// Replace a stream's value with `value` (at most what an attribute holds).
+    fn store_stream(
+        &self,
+        fs: &mut FsGuard<'_>,
+        ino: u32,
+        stream: &[u8],
+        value: &[u8],
+    ) -> winfsp::Result<()> {
+        const MAX_STREAM: usize = 64 * 1024;
+        if value.len() > MAX_STREAM {
+            return Err(nt(STATUS_DISK_FULL));
+        }
+        fs.0.xattr_set(ino, stream, value).map_err(fsp_err)
     }
 
     /// The security descriptor of `inode`, if descriptors are enabled.
@@ -304,6 +380,7 @@ impl Driver {
             ino,
             parent,
             name,
+            stream: None,
             is_dir: inode.is_dir(),
             delete: AtomicBool::new(false),
             deleted: AtomicBool::new(false),
@@ -330,10 +407,16 @@ impl FileSystemContext for Driver {
             target: self.stats.as_ref().map(|s| &s.security_nanos),
         };
         let mut fs = FsGuard::new(self.lock_fs());
-        let components = map::path_to_components(file_name);
+        let (base, stream) = map::split_stream(file_name);
+        let components = map::path_to_components(&base);
         let ino = self.resolve_components(&mut fs, &components)?;
         let name = components.last().cloned().unwrap_or_default();
         let inode: Inode = fs.read_inode(ino)?;
+        // WinFsp opens what this reports as existing and creates what it
+        // reports as missing, so a stream that is not there has to say so.
+        if let Some(stream) = &stream {
+            self.stream_value(&mut fs, ino, stream)?;
+        }
         // Without descriptors a zero-sized one makes WinFsp skip access
         // checks; with them Windows enforces the ext4 mode bits.
         let descriptor = self.descriptor_for(&inode)?;
@@ -344,7 +427,12 @@ impl FileSystemContext for Driver {
         Ok(FileSecurity {
             reparse: false,
             sz_security_descriptor: size as u64,
-            attributes: map::attributes_for(&inode, &name, self.hide_dotfiles),
+            // A stream is a plain file even when it hangs off a directory.
+            attributes: if stream.is_some() {
+                map::FILE_ATTRIBUTE_NORMAL
+            } else {
+                map::attributes_for(&inode, &name, self.hide_dotfiles)
+            },
         })
     }
 
@@ -363,7 +451,8 @@ impl FileSystemContext for Driver {
             target: self.stats.as_ref().map(|s| &s.open_nanos),
         };
         let mut fs = FsGuard::new(self.lock_fs());
-        let components = map::path_to_components(file_name);
+        let (base, stream) = map::split_stream(file_name);
+        let components = map::path_to_components(&base);
         let ino = self.resolve_components(&mut fs, &components)?;
         let name = components.last().cloned().unwrap_or_default();
         let parent = if components.is_empty() {
@@ -372,6 +461,14 @@ impl FileSystemContext for Driver {
             self.resolve_components(&mut fs, &components[..components.len() - 1])?
         };
         let inode = fs.read_inode(ino)?;
+        if let Some(stream) = stream {
+            let value = self.stream_value(&mut fs, ino, &stream)?;
+            self.fill_stream_info(file_info.as_mut(), &inode, ino, &name, value.len() as u64);
+            let mut ctx = self.context_for(&mut fs, ino, parent, name)?;
+            ctx.stream = Some(stream);
+            ctx.is_dir = false;
+            return Ok(ctx);
+        }
         map::fill_file_info(file_info.as_mut(), &inode, ino, &name, self.hide_dotfiles);
         self.context_for(&mut fs, ino, parent, name)
     }
@@ -392,6 +489,10 @@ impl FileSystemContext for Driver {
     ) -> winfsp::Result<Self::FileContext> {
         if self.read_only {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        let (base, stream) = map::split_stream(file_name);
+        if let Some(stream) = stream {
+            return self.create_stream(&base, stream, create_options, file_info);
         }
         let mut fs = FsGuard::new(self.lock_fs());
         let (parent, name) = self.split_parent(&mut fs, file_name)?;
@@ -444,7 +545,15 @@ impl FileSystemContext for Driver {
         });
         const FSP_CLEANUP_DELETE: u32 = 0x01;
         let delete = flags & FSP_CLEANUP_DELETE != 0 || context.delete.load(Ordering::SeqCst);
-        if delete && !context.deleted.swap(true, Ordering::SeqCst) {
+        if delete && context.stream.is_some() && !context.deleted.swap(true, Ordering::SeqCst) {
+            // Deleting a stream removes its attribute, never the file.
+            let mut fs = FsGuard::new(self.lock_fs());
+            if let Some(stream) = &context.stream {
+                if let Err(e) = fs.0.xattr_remove(context.ino, stream) {
+                    tracing::warn!("cleanup: removing a stream failed: {e}");
+                }
+            }
+        } else if delete && !context.deleted.swap(true, Ordering::SeqCst) {
             let mut fs = FsGuard::new(self.lock_fs());
             if let Err(e) = fs.unlink(context.parent, &context.name, context.ino) {
                 tracing::warn!(
@@ -540,6 +649,11 @@ impl FileSystemContext for Driver {
     ) -> winfsp::Result<()> {
         let mut fs = FsGuard::new(self.lock_fs());
         let inode = fs.read_inode(context.ino)?;
+        if let Some(stream) = &context.stream {
+            let len = self.stream_value(&mut fs, context.ino, stream)?.len();
+            self.fill_stream_info(file_info, &inode, context.ino, &context.name, len as u64);
+            return Ok(());
+        }
         map::fill_file_info(
             file_info,
             &inode,
@@ -563,6 +677,12 @@ impl FileSystemContext for Driver {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
         let mut fs = FsGuard::new(self.lock_fs());
+        if let Some(stream) = &context.stream {
+            self.store_stream(&mut fs, context.ino, stream, b"")?;
+            let inode = fs.read_inode(context.ino)?;
+            self.fill_stream_info(file_info, &inode, context.ino, &context.name, 0);
+            return Ok(());
+        }
         fs.truncate(context.ino, 0)?;
         let mut inode = fs.read_inode(context.ino)?;
         // `0xFFFF_FFFF` (INVALID_FILE_ATTRIBUTES) means "do not change them".
@@ -629,13 +749,16 @@ impl FileSystemContext for Driver {
     /// is the new one (see FSP_FILE_SYSTEM_INTERFACE::Rename).
     fn rename(
         &self,
-        _context: &Self::FileContext,
+        context: &Self::FileContext,
         file_name: &U16CStr,
         new_file_name: &U16CStr,
         replace_if_exists: bool,
     ) -> winfsp::Result<()> {
         if self.read_only {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        if context.stream.is_some() {
+            return Err(nt(STATUS_NOT_SUPPORTED));
         }
         let mut fs = FsGuard::new(self.lock_fs());
         let (old_parent, old_name) = self.split_parent(&mut fs, file_name)?;
@@ -744,6 +867,22 @@ impl FileSystemContext for Driver {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
         let mut fs = FsGuard::new(self.lock_fs());
+        if let Some(stream) = &context.stream {
+            let mut value = self.stream_value(&mut fs, context.ino, stream)?;
+            if !set_allocation_size || (new_size as usize) < value.len() {
+                value.resize(new_size as usize, 0);
+                self.store_stream(&mut fs, context.ino, stream, &value)?;
+            }
+            let inode = fs.read_inode(context.ino)?;
+            self.fill_stream_info(
+                file_info,
+                &inode,
+                context.ino,
+                &context.name,
+                value.len() as u64,
+            );
+            return Ok(());
+        }
         // An allocation size is only a reservation: it may shrink the file
         // but must never grow it (Windows rounds it up to the cluster size,
         // which would otherwise inflate the file to a block multiple).
@@ -782,6 +921,14 @@ impl FileSystemContext for Driver {
             target: self.stats.as_ref().map(|s| &s.read_nanos),
         };
         let mut fs = FsGuard::new(self.lock_fs());
+        if let Some(stream) = &context.stream {
+            let value = self.stream_value(&mut fs, context.ino, stream)?;
+            let start = (offset as usize).min(value.len());
+            let n = buffer.len().min(value.len() - start);
+            buffer[..n].copy_from_slice(&value[start..start + n]);
+            return Ok(n as u32);
+        }
+        let mut fs = fs;
         let mut file = fs.open_file(context.ino, false)?;
         let n = file.read_at(offset, buffer).map_err(fsp_err)?;
         Ok(n as u32)
@@ -800,6 +947,28 @@ impl FileSystemContext for Driver {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
         let mut fs = FsGuard::new(self.lock_fs());
+        if let Some(stream) = &context.stream {
+            let mut value = self.stream_value(&mut fs, context.ino, stream)?;
+            let at = if write_to_eof {
+                value.len()
+            } else {
+                offset as usize
+            };
+            if at + buffer.len() > value.len() {
+                value.resize(at + buffer.len(), 0);
+            }
+            value[at..at + buffer.len()].copy_from_slice(buffer);
+            self.store_stream(&mut fs, context.ino, stream, &value)?;
+            let inode = fs.read_inode(context.ino)?;
+            self.fill_stream_info(
+                file_info,
+                &inode,
+                context.ino,
+                &context.name,
+                value.len() as u64,
+            );
+            return Ok(buffer.len() as u32);
+        }
         let offset = if write_to_eof {
             fs.read_inode(context.ino)?.size()
         } else {
@@ -817,6 +986,38 @@ impl FileSystemContext for Driver {
             self.hide_dotfiles,
         );
         Ok(n as u32)
+    }
+
+    fn get_stream_info(
+        &self,
+        context: &Self::FileContext,
+        buffer: &mut [u8],
+    ) -> winfsp::Result<u32> {
+        let mut fs = FsGuard::new(self.lock_fs());
+        let inode = fs.read_inode(context.ino)?;
+        let mut cursor = 0u32;
+        let mut info: StreamInfo = StreamInfo::new();
+        if !inode.is_dir() {
+            // The file's own data comes first, as on NTFS.
+            let name: Vec<u16> = Vec::new();
+            WideNameInfo::set_name_raw(&mut info, name.as_slice())?;
+            info.stream_size = inode.size();
+            info.stream_alloc_size = inode.blocks() * 512;
+            if !info.append_to_buffer(buffer, &mut cursor) {
+                return Ok(cursor);
+            }
+        }
+        for (name, len) in fs.xattr_list(context.ino).map_err(fsp_err)? {
+            info.reset();
+            WideNameInfo::set_name_raw(&mut info, map::stream_display_name(&name).as_slice())?;
+            info.stream_size = len as u64;
+            info.stream_alloc_size = len as u64;
+            if !info.append_to_buffer(buffer, &mut cursor) {
+                return Ok(cursor);
+            }
+        }
+        <StreamInfo as WideNameInfo>::finalize_buffer(buffer, &mut cursor);
+        Ok(cursor)
     }
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> winfsp::Result<()> {

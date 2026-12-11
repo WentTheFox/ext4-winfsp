@@ -2,7 +2,7 @@
 //! names, timestamps, attributes and reparse points.
 
 use ext4fs::Inode;
-use widestring::U16CStr;
+use widestring::{U16CStr, U16CString};
 
 use winfsp::filesystem::FileInfo;
 
@@ -143,6 +143,41 @@ pub fn path_to_components(path: &U16CStr) -> Vec<Vec<u8>> {
 /// Seconds between 1601-01-01 and 1970-01-01.
 const EPOCH_DIFF: i64 = 11_644_473_600;
 
+/// Split `\dir\file:stream:$DATA` into the file path and the stream name.
+///
+/// The unnamed data stream (`file`, `file::$DATA`) and a directory's index
+/// (`dir::$INDEX_ALLOCATION`) have no stream name.  A stream's name is also
+/// the name of the ext4 extended attribute that holds it.
+pub fn split_stream(path: &U16CStr) -> (U16CString, Option<Vec<u8>>) {
+    let units = path.as_slice();
+    let start = units
+        .iter()
+        .rposition(|&c| c == u16::from(b'\\'))
+        .map_or(0, |i| i + 1);
+    let Some(rel) = units[start..].iter().position(|&c| c == u16::from(b':')) else {
+        return (path.to_owned(), None);
+    };
+    let colon = start + rel;
+    let base = U16CString::from_vec_truncate(units[..colon].to_vec());
+    let rest = &units[colon + 1..];
+    // `name:$DATA` is the stream `name`; anything after a second colon is the
+    // stream type.
+    let name = rest
+        .iter()
+        .position(|&c| c == u16::from(b':'))
+        .map_or(rest, |end| &rest[..end]);
+    if name.is_empty() {
+        return (base, None);
+    }
+    let name = U16CString::from_vec_truncate(name.to_vec());
+    (base, Some(name_to_ext4(&name)))
+}
+
+/// The name a stream is listed under (WinFsp adds the `:` and `:$DATA`).
+pub fn stream_display_name(name: &[u8]) -> Vec<u16> {
+    name_from_ext4(name)
+}
+
 pub fn timestamp_to_filetime(secs: i64, nsecs: u32) -> u64 {
     let t = secs.saturating_add(EPOCH_DIFF);
     (t as u64)
@@ -261,6 +296,38 @@ pub fn mode_with_readonly(mode: u32, readonly: bool) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    fn split(path: &str) -> (String, Option<Vec<u8>>) {
+        let (base, stream) = split_stream(&U16CString::from_str(path).unwrap());
+        (base.to_string_lossy(), stream)
+    }
+
+    #[test]
+    fn stream_names_are_split_off_the_path() {
+        let bs = char::from(92u8);
+        let p = |s: &str| s.replace('/', &bs.to_string());
+        assert_eq!(split(&p("/dir/file.txt")), (p("/dir/file.txt"), None));
+        assert_eq!(
+            split(&p("/dir/file.txt::$DATA")),
+            (p("/dir/file.txt"), None)
+        );
+        assert_eq!(
+            split(&p("/dir/file.txt:note")),
+            (p("/dir/file.txt"), Some(b"note".to_vec()))
+        );
+        assert_eq!(
+            split(&p("/dir/file.txt:user.note:$DATA")),
+            (p("/dir/file.txt"), Some(b"user.note".to_vec()))
+        );
+        // A directory's index is not a stream.
+        assert_eq!(split(&p("/dir::$INDEX_ALLOCATION")), (p("/dir"), None));
+        // A colon in an earlier component is not a stream separator.
+        assert_eq!(split(&p("/a:b/c")), (p("/a:b/c"), None).clone());
+        assert_eq!(
+            stream_display_name(b"user.note"),
+            "user.note".encode_utf16().collect::<Vec<u16>>()
+        );
+    }
+
     use super::*;
     use widestring::U16CString;
 

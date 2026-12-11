@@ -1176,6 +1176,99 @@ impl Fs {
         })
     }
 
+    /// Names and value sizes of an inode's extended attributes.
+    ///
+    /// `system.data` is left out: it holds an inline-data file's contents and
+    /// is not something a user attached.
+    pub fn xattr_list(&mut self, ino: u32) -> Result<Vec<(Vec<u8>, usize)>> {
+        unsafe extern "C" fn collect(
+            name: *mut c_char,
+            _value: *mut c_char,
+            value_len: usize,
+            data: *mut c_void,
+        ) -> c_int {
+            let out = &mut *(data as *mut Vec<(Vec<u8>, usize)>);
+            let name = std::ffi::CStr::from_ptr(name).to_bytes().to_vec();
+            if name != b"system.data" {
+                out.push((name, value_len));
+            }
+            0
+        }
+        self.with_xattrs(ino, |handle| {
+            let mut out: Vec<(Vec<u8>, usize)> = Vec::new();
+            check(unsafe {
+                sys::ext2fs_xattrs_iterate(handle, Some(collect), (&mut out as *mut Vec<_>).cast())
+            })?;
+            Ok(out)
+        })
+    }
+
+    /// The value of one extended attribute, or `None` if it is not set.
+    pub fn xattr_get(&mut self, ino: u32, name: &[u8]) -> Result<Option<Vec<u8>>> {
+        let key = xattr_key(name)?;
+        self.with_xattrs(ino, |handle| {
+            let mut value: *mut c_void = ptr::null_mut();
+            let mut len: usize = 0;
+            let ec = unsafe { sys::ext2fs_xattr_get(handle, key.as_ptr(), &mut value, &mut len) };
+            if ec == sys::EXT2_ET_EA_KEY_NOT_FOUND as sys::errcode_t {
+                return Ok(None);
+            }
+            check(ec)?;
+            let bytes = if value.is_null() {
+                Vec::new()
+            } else {
+                // SAFETY: libext2fs returned `len` bytes at `value`, allocated
+                // with malloc; we copy them and release the original.
+                let copy = unsafe { std::slice::from_raw_parts(value as *const u8, len) }.to_vec();
+                unsafe { libc::free(value) };
+                copy
+            };
+            Ok(Some(bytes))
+        })
+    }
+
+    /// Set (create or replace) an extended attribute.
+    pub fn xattr_set(&mut self, ino: u32, name: &[u8], value: &[u8]) -> Result<()> {
+        self.require_rw()?;
+        let key = xattr_key(name)?;
+        self.op(|fs| {
+            fs.with_xattrs(ino, |handle| {
+                check(unsafe {
+                    sys::ext2fs_xattr_set(handle, key.as_ptr(), value.as_ptr().cast(), value.len())
+                })?;
+                check(unsafe { sys::ext2fs_xattrs_write(handle) })
+            })
+        })
+    }
+
+    /// Remove an extended attribute.  Removing one that is not set succeeds.
+    pub fn xattr_remove(&mut self, ino: u32, name: &[u8]) -> Result<()> {
+        self.require_rw()?;
+        let key = xattr_key(name)?;
+        self.op(|fs| {
+            fs.with_xattrs(ino, |handle| {
+                let ec = unsafe { sys::ext2fs_xattr_remove(handle, key.as_ptr()) };
+                if ec != 0 && ec != sys::EXT2_ET_EA_KEY_NOT_FOUND as sys::errcode_t {
+                    return check(ec);
+                }
+                check(unsafe { sys::ext2fs_xattrs_write(handle) })
+            })
+        })
+    }
+
+    /// Open and read an inode's attribute handle for `f`, then close it.
+    fn with_xattrs<T>(
+        &mut self,
+        ino: u32,
+        f: impl FnOnce(*mut sys::ext2_xattr_handle) -> Result<T>,
+    ) -> Result<T> {
+        let mut handle: *mut sys::ext2_xattr_handle = ptr::null_mut();
+        check(unsafe { sys::ext2fs_xattrs_open(self.raw, ino, &mut handle) })?;
+        let result = check(unsafe { sys::ext2fs_xattrs_read(handle) }).and_then(|()| f(handle));
+        unsafe { sys::ext2fs_xattrs_close(&mut handle) };
+        result
+    }
+
     /// Update mode/uid/gid/timestamps in one read-modify-write.
     #[allow(clippy::too_many_arguments)]
     pub fn set_attributes(
@@ -1668,4 +1761,9 @@ fn superblock_hi(sb: *const sys::ext2_super_block, offset: usize) -> u32 {
         let p = (sb as *const u8).add(offset);
         u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
     }
+}
+
+/// A C string for an attribute name, which cannot contain a NUL.
+fn xattr_key(name: &[u8]) -> Result<CString> {
+    CString::new(name).map_err(|_| Error::Invalid("attribute name contains a NUL".into()))
 }
