@@ -880,6 +880,40 @@ impl Fs {
         Ok(ino)
     }
 
+    /// `mkdir`, owned by `uid`/`gid` instead of root.
+    pub fn mkdir_owned(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<u32> {
+        self.require_rw()?;
+        self.op(|fs| {
+            let ino = fs.mkdir_inner(parent, name, mode)?;
+            fs.set_attributes_inner(ino, None, Some(uid), Some(gid), None, None, None)?;
+            Ok(ino)
+        })
+    }
+
+    /// `symlink`, owned by `uid`/`gid` instead of root.
+    pub fn symlink_owned(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        target: &[u8],
+        uid: u32,
+        gid: u32,
+    ) -> Result<u32> {
+        self.require_rw()?;
+        self.op(|fs| {
+            let ino = fs.symlink_inner(parent, name, target)?;
+            fs.set_attributes_inner(ino, None, Some(uid), Some(gid), None, None, None)?;
+            Ok(ino)
+        })
+    }
+
     /// Create a symlink.
     pub fn symlink(&mut self, parent: u32, name: &[u8], target: &[u8]) -> Result<u32> {
         self.require_rw()?;

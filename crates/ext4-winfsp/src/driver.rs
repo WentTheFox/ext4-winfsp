@@ -141,11 +141,29 @@ impl<'a> FsGuard<'a> {
             .create_file(parent, name, mode, uid, gid)
             .map_err(fsp_err)
     }
-    fn mkdir(&mut self, parent: u32, name: &[u8], mode: u32) -> winfsp::Result<u32> {
-        self.0.mkdir(parent, name, mode).map_err(fsp_err)
+    fn mkdir(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> winfsp::Result<u32> {
+        self.0
+            .mkdir_owned(parent, name, mode, uid, gid)
+            .map_err(fsp_err)
     }
-    fn symlink(&mut self, parent: u32, name: &[u8], target: &[u8]) -> winfsp::Result<u32> {
-        self.0.symlink(parent, name, target).map_err(fsp_err)
+    fn symlink(
+        &mut self,
+        parent: u32,
+        name: &[u8],
+        target: &[u8],
+        uid: u32,
+        gid: u32,
+    ) -> winfsp::Result<u32> {
+        self.0
+            .symlink_owned(parent, name, target, uid, gid)
+            .map_err(fsp_err)
     }
     fn unlink(&mut self, parent: u32, name: &[u8], ino: u32) -> winfsp::Result<()> {
         self.0.unlink(parent, name, ino).map_err(fsp_err)
@@ -516,9 +534,9 @@ impl FileSystemContext for Driver {
 
         let ino = if extra_buffer_is_reparse_point {
             let target = reparse_target(extra_buffer)?;
-            fs.symlink(parent, &name, &target)?
+            fs.symlink(parent, &name, &target, self.uid, self.gid)?
         } else if is_dir {
-            fs.mkdir(parent, &name, 0o755)?
+            fs.mkdir(parent, &name, 0o755, self.uid, self.gid)?
         } else {
             let mode = if file_attributes & map::FILE_ATTRIBUTE_READONLY != 0 {
                 0o444
@@ -1086,7 +1104,7 @@ impl FileSystemContext for Driver {
         let mut fs = FsGuard::new(self.lock_fs());
         // Replace the placeholder regular file with a symlink.
         let _ = fs.unlink(context.parent, &context.name, context.ino);
-        fs.symlink(context.parent, &context.name, &target)?;
+        fs.symlink(context.parent, &context.name, &target, self.uid, self.gid)?;
         Ok(())
     }
 
