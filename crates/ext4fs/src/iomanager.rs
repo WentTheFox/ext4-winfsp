@@ -70,6 +70,127 @@ pub fn unregister(id: u64) -> Option<Box<dyn Backend>> {
     registry().lock().unwrap().backends.remove(&id)
 }
 
+/// The device, plus the metadata blocks whose write to their home location is
+/// being put off.
+///
+/// A committed transaction is durable once its log entry is on disk; copying
+/// its blocks home (the checkpoint) only has to happen before the log space is
+/// reused.  Doing it per transaction costs a scattered write for every bitmap,
+/// inode-table and directory block each time, on devices where every command
+/// costs ~100 ms.  Holding them here lets many transactions share one sorted
+/// batch, and a block changed by several of them is written once.  Reads see
+/// the held copies, so nothing above notices.
+struct Overlay {
+    inner: Box<dyn Backend>,
+    block_size: u64,
+    held: BTreeMap<u64, Vec<u8>>,
+}
+
+impl Overlay {
+    fn new(inner: Box<dyn Backend>) -> Self {
+        Self {
+            inner,
+            block_size: 0,
+            held: BTreeMap::new(),
+        }
+    }
+
+    /// Run `f(held block, its offset in the request)` for each held block that
+    /// overlaps `offset..offset+len`.
+    fn overlapping(&mut self, offset: u64, len: usize, mut f: impl FnMut(&mut Vec<u8>, i64)) {
+        if self.held.is_empty() || self.block_size == 0 || len == 0 {
+            return;
+        }
+        let bs = self.block_size;
+        let (first, last) = (offset / bs, (offset + len as u64 - 1) / bs);
+        for (block, data) in self.held.range_mut(first..=last) {
+            f(data, (block * bs) as i64 - offset as i64);
+        }
+    }
+}
+
+impl Overlay {
+    fn into_inner(self) -> Box<dyn Backend> {
+        self.inner
+    }
+}
+
+impl Backend for Overlay {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read_at(offset, buf)?;
+        let bs = self.block_size as i64;
+        self.overlapping(offset, n, |data, rel| {
+            // `rel` is where the block starts relative to the request.
+            let from = (-rel).max(0) as usize;
+            let to = (n as i64 - rel).min(bs).max(0) as usize;
+            if to > from {
+                let dst = (rel + from as i64) as usize;
+                buf[dst..dst + (to - from)].copy_from_slice(&data[from..to]);
+            }
+        });
+        Ok(n)
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write_at(offset, buf)?;
+        let bs = self.block_size as i64;
+        // A newer write supersedes what is held for the blocks it touches.
+        self.overlapping(offset, n, |data, rel| {
+            let from = (-rel).max(0) as usize;
+            let to = (n as i64 - rel).min(bs).max(0) as usize;
+            if to > from {
+                let src = (rel + from as i64) as usize;
+                data[from..to].copy_from_slice(&buf[src..src + (to - from)]);
+            }
+        });
+        Ok(n)
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+
+    fn defer(&mut self, blocks: &[(u64, Vec<u8>)]) -> bool {
+        if self.block_size == 0
+            || blocks
+                .iter()
+                .any(|(_, d)| d.len() as u64 != self.block_size)
+        {
+            return false;
+        }
+        for (block, data) in blocks {
+            self.held.insert(*block, data.clone());
+        }
+        true
+    }
+
+    fn checkpoint(&mut self) -> io::Result<()> {
+        if self.held.is_empty() {
+            return Ok(());
+        }
+        let mut writer = BlockWriter::new(&mut *self.inner, self.block_size as u32);
+        for (block, data) in &self.held {
+            writer.push(*block, data)?;
+        }
+        writer.flush()?;
+        self.inner.flush()?;
+        self.held.clear();
+        Ok(())
+    }
+
+    fn deferred_bytes(&self) -> usize {
+        self.held.len() * self.block_size as usize
+    }
+}
+
 /// Blocks written during the current operation but not yet on disk.
 #[derive(Default)]
 struct Transaction {
@@ -390,7 +511,7 @@ impl MetadataMap {
 
 struct ChannelState {
     id: u64,
-    backend: Box<dyn Backend>,
+    backend: Overlay,
     name: CString,
     /// Filesystem block size, used to slice byte ranges into blocks.  Zero
     /// until libext2fs has told us (or until `set_journal` runs).
@@ -579,7 +700,7 @@ impl ChannelState {
         match (&mut self.transaction, self.block_size) {
             (Some(tx), bs) if bs != 0 => {
                 let metadata = self.metadata.clone();
-                tx.write(&mut *self.backend, bs, offset, buf, move |block| {
+                tx.write(&mut self.backend, bs, offset, buf, move |block| {
                     is_data && !metadata.as_ref().is_some_and(|map| map.contains(block))
                 })
             }
@@ -652,10 +773,10 @@ impl ChannelState {
             // In-place data is about to land; make sure no old transaction in
             // the log can be replayed over it.  See `Journal::empty_if_live`.
             if let Some(journal) = self.journal.as_mut() {
-                journal.empty_if_live(&mut *self.backend, direct.iter().map(|(b, _)| *b))?;
+                journal.empty_if_live(&mut self.backend, direct.iter().map(|(b, _)| *b))?;
             }
             {
-                let mut writer = BlockWriter::new(&mut *self.backend, self.block_size);
+                let mut writer = BlockWriter::new(&mut self.backend, self.block_size);
                 for (block, data) in &direct {
                     writer.push(*block, data)?;
                 }
@@ -675,9 +796,9 @@ impl ChannelState {
         }
         if let Some(journal) = &mut self.journal {
             // The journal's own pre-commit flush also makes `direct` durable.
-            journal.commit(&mut *self.backend, &changed, self.crash_after_commit)?;
+            journal.commit(&mut self.backend, &changed, self.crash_after_commit)?;
         } else {
-            let mut writer = BlockWriter::new(&mut *self.backend, self.block_size);
+            let mut writer = BlockWriter::new(&mut self.backend, self.block_size);
             for (block, data) in &changed {
                 writer.push(*block, data)?;
             }
@@ -747,7 +868,7 @@ unsafe extern "C" fn io_open(
 
     let state = Box::new(ChannelState {
         id,
-        backend,
+        backend: Overlay::new(backend),
         name: CString::new(name_str).unwrap_or_default(),
         block_size: 0,
         journal: None,
@@ -788,7 +909,12 @@ unsafe extern "C" fn io_close(channel: sys::io_channel) -> Errcode {
     }
     let chan = Box::from_raw(channel);
     if !chan.private_data.is_null() {
-        let state = Box::from_raw(chan.private_data.cast::<ChannelState>());
+        let mut state = Box::from_raw(chan.private_data.cast::<ChannelState>());
+        // Held metadata has to reach its home location before the device is
+        // handed back; the log still has it if this fails.
+        if let Err(e) = state.backend.checkpoint() {
+            tracing::warn!("failed to checkpoint on close: {e}");
+        }
         // libext2fs can reopen the same device under the same name (journal
         // recovery does that after it has rewritten the filesystem).  Park the
         // backend in the registry so the next `open` finds it again.
@@ -796,7 +922,7 @@ unsafe extern "C" fn io_close(channel: sys::io_channel) -> Errcode {
             .lock()
             .unwrap()
             .backends
-            .insert(state.id, state.backend);
+            .insert(state.id, state.backend.into_inner());
     }
     0
 }
@@ -1096,6 +1222,7 @@ pub unsafe fn set_journal(fs: sys::ext2_filsys, journal: Journal) {
 pub unsafe fn set_block_size(fs: sys::ext2_filsys, block_size: u32) {
     if let Some(state) = state_of(fs) {
         state.block_size = block_size;
+        state.backend.block_size = block_size as u64;
     }
     // Rebuild the metadata map here too: journal replay reopens the
     // filesystem, so group descriptors move to a new allocation.
@@ -1124,7 +1251,7 @@ pub unsafe fn empty_journal(fs: sys::ext2_filsys) -> io::Result<()> {
             state.read_cache.clear();
             state.block_cache.clear();
             match &mut state.journal {
-                Some(journal) => journal.mark_empty(&mut *state.backend),
+                Some(journal) => journal.mark_empty(&mut state.backend),
                 None => Ok(()),
             }
         }

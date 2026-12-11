@@ -18,6 +18,24 @@ pub trait Backend: Send {
     }
     fn is_read_only(&self) -> bool;
 
+    /// Hold `blocks` (whole filesystem blocks) instead of writing them to
+    /// their home location yet, serving reads of them meanwhile.  Returns
+    /// whether the backend took them; the default does not.
+    fn defer(&mut self, _blocks: &[(u64, Vec<u8>)]) -> bool {
+        false
+    }
+
+    /// Write everything held by [`Backend::defer`] to its home location and
+    /// flush it.
+    fn checkpoint(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Bytes currently held by [`Backend::defer`].
+    fn deferred_bytes(&self) -> usize {
+        0
+    }
+
     /// Synchronous read that must fill `buf` completely.
     fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let mut done = 0;

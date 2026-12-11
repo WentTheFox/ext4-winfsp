@@ -103,6 +103,9 @@ impl TagFormat {
     }
 }
 
+/// How much checkpoint work a backend may hold back before it must be written.
+const MAX_DEFERRED_BYTES: usize = 16 << 20;
+
 /// A parsed, writable journal.
 #[derive(Debug)]
 pub struct Journal {
@@ -371,23 +374,40 @@ impl Journal {
         write_block(backend, self.map[log as usize], &commit, bs)?;
 
         // 3. Point the journal at the transaction before checkpointing it, so
-        //    a crash during the checkpoint is recoverable.
-        put_be32(&mut self.superblock, sb::SEQUENCE, tid);
-        put_be32(&mut self.superblock, sb::START, start as u32);
-        self.superblock_csum_set();
-        write_block(
-            backend,
-            self.map[0],
-            &self.superblock,
-            self.superblock.len(),
-        )?;
+        //    a crash during the checkpoint is recoverable.  When the log is
+        //    already live, this transaction directly follows the previous one
+        //    and recovery will find it from the existing start; only a log
+        //    that was empty (or whose contents are unknown) needs repointing.
+        if be32(&self.superblock, sb::START) == 0 || self.live_unknown {
+            put_be32(&mut self.superblock, sb::SEQUENCE, tid);
+            put_be32(&mut self.superblock, sb::START, start as u32);
+            self.superblock_csum_set();
+            write_block(
+                backend,
+                self.map[0],
+                &self.superblock,
+                self.superblock.len(),
+            )?;
+            self.live_unknown = false;
+        }
         backend.flush()?;
 
         if crash_after_commit {
             return Err(io::Error::other("simulated crash before checkpoint"));
         }
 
-        // 4. Checkpoint, then make it durable before the log is reused.
+        // 4. Checkpoint, then make it durable before the log is reused.  A
+        //    backend that can hold the blocks does so, and the copy home
+        //    happens once for many transactions (see `Overlay`).
+        if backend.defer(blocks) {
+            self.live_blocks.extend(blocks.iter().map(|(b, _)| *b));
+            self.sequence = tid.wrapping_add(1);
+            self.head = log + 1;
+            if backend.deferred_bytes() >= MAX_DEFERRED_BYTES {
+                backend.checkpoint()?;
+            }
+            return Ok(());
+        }
         let mut checkpoint = BlockWriter::new(backend, self.blocksize);
         for (block, data) in blocks {
             checkpoint.push(*block, data)?;
@@ -440,6 +460,8 @@ impl Journal {
     /// Mark the log empty (clean unmount): the last transaction is fully
     /// checkpointed and the next one gets a fresh id.
     pub fn mark_empty(&mut self, backend: &mut dyn Backend) -> io::Result<()> {
+        // Everything the log still covers has to be home before it is dropped.
+        backend.checkpoint()?;
         put_be32(&mut self.superblock, sb::SEQUENCE, self.sequence);
         put_be32(&mut self.superblock, sb::START, 0);
         self.superblock_csum_set();
