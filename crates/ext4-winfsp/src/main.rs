@@ -1,5 +1,6 @@
 //! `ext4win`: mount ext4 filesystems on Windows.
 
+mod acl;
 mod driver;
 mod map;
 
@@ -58,6 +59,19 @@ enum Command {
         /// ext4 gid to report as the current Windows group.
         #[arg(long, default_value_t = 0)]
         gid: u32,
+
+        /// Which Windows account an ext4 uid or gid stands for, as
+        /// `ID=ACCOUNT` (an account name or a SID such as `S-1-5-21-...`).
+        /// Repeat for several.  `--uid` and `--gid` already stand for the
+        /// account that runs the mount; ids that are not mapped get SIDs no
+        /// real account has, so only the "other" permission bits reach them.
+        #[arg(long = "uid-map", value_name = "ID=ACCOUNT", value_parser = acl::parse_mapping)]
+        uid_map: Vec<acl::IdMapping>,
+
+        /// Do not enforce ext4 owners and permission bits: every file is open
+        /// to every Windows user (the behaviour before permissions existed).
+        #[arg(long)]
+        no_permissions: bool,
     },
     /// Stop a mounted filesystem cleanly (flushes and marks it clean).
     Unmount {
@@ -192,6 +206,8 @@ fn main() -> Result<()> {
             hide_dotfiles,
             uid,
             gid,
+            uid_map,
+            no_permissions,
         } => {
             // `mount --disk 2 --partition 2 H:` has no image path, so clap
             // hands the lone positional to `image`; it is the mount point.
@@ -209,6 +225,8 @@ fn main() -> Result<()> {
                 hide_dotfiles,
                 uid,
                 gid,
+                &uid_map,
+                !no_permissions,
             )
         }
         Command::Unmount { pid } => cmd_unmount(pid),
@@ -464,6 +482,7 @@ fn spawn_stats_reporter(stats: std::sync::Arc<ext4fs::IoStats>, secs: u64) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_mount(
     source: &SourceArgs,
     mountpoint: &str,
@@ -471,6 +490,8 @@ fn cmd_mount(
     hide_dotfiles: bool,
     uid: u32,
     gid: u32,
+    uid_map: &[acl::IdMapping],
+    permissions: bool,
 ) -> Result<()> {
     ensure_winfsp_dll()?;
     let mut backend = source.open(!read_only)?;
@@ -514,6 +535,24 @@ fn cmd_mount(
     let journaling = fs.journaling();
     let sb = fs.superblock().clone();
     let mut driver = Driver::new(fs, hide_dotfiles, uid, gid);
+    if permissions {
+        // The ids this mount presents as "you" stand for the account running
+        // it; explicit mappings win over that.
+        let me = acl::current_user_sid()?;
+        let mut accounts: std::collections::BTreeMap<u32, String> =
+            std::collections::BTreeMap::new();
+        accounts.insert(uid, me.clone());
+        accounts.insert(gid, me);
+        for entry in uid_map {
+            accounts.insert(entry.id, entry.account.clone());
+        }
+        let entries: Vec<acl::IdMapping> = accounts
+            .into_iter()
+            .map(|(id, account)| acl::IdMapping { id, account })
+            .collect();
+        acl::install_id_map(&entries)?;
+        driver = driver.with_acl();
+    }
     if let Some(stats) = stats {
         driver = driver.with_stats(stats);
     }
@@ -525,7 +564,7 @@ fn cmd_mount(
         .case_sensitive_search(true)
         .case_preserved_names(true)
         .unicode_on_disk(true)
-        .persistent_acls(false)
+        .persistent_acls(permissions)
         .read_only_volume(read_only)
         .flush_and_purge_on_cleanup(true)
         .filesystem_name(if sb.has_journal() { "ext4" } else { "ext2" });

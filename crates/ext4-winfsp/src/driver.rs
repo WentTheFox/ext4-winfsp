@@ -12,6 +12,7 @@ use winfsp::filesystem::{
 };
 use winfsp::FspError;
 
+use crate::acl::{Acl, Ownership};
 use crate::map;
 
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
@@ -25,6 +26,16 @@ const STATUS_DISK_FULL: i32 = 0xC000_007Fu32 as i32;
 const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
 const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+
+/// Copy a security descriptor into the buffer WinFsp provides, when it fits.
+/// WinFsp compares the size we report with its buffer and reports the
+/// overflow itself.
+fn copy_descriptor(out: &mut [c_void], sd: &[u8]) {
+    if out.len() >= sd.len() {
+        // SAFETY: both ranges are at least `sd.len()` bytes and do not overlap.
+        unsafe { std::ptr::copy_nonoverlapping(sd.as_ptr(), out.as_mut_ptr().cast(), sd.len()) };
+    }
+}
 
 fn nt(status: i32) -> FspError {
     FspError::NTSTATUS(status)
@@ -189,6 +200,8 @@ pub struct Driver {
     gid: u32,
     read_only: bool,
     stats: Option<std::sync::Arc<ext4fs::IoStats>>,
+    /// Present when security descriptors are synthesized from the mode bits.
+    acl: Option<Acl>,
 }
 
 impl Driver {
@@ -201,7 +214,31 @@ impl Driver {
             gid,
             read_only,
             stats: None,
+            acl: None,
         }
+    }
+
+    /// Present ext4 ownership and mode bits as security descriptors, so
+    /// Windows enforces them, and turn `SetSecurity` into chmod/chown.
+    pub fn with_acl(mut self) -> Self {
+        self.acl = Some(Acl::default());
+        self
+    }
+
+    /// The security descriptor of `inode`, if descriptors are enabled.
+    fn descriptor_for(&self, inode: &Inode) -> winfsp::Result<Option<std::sync::Arc<Vec<u8>>>> {
+        let Some(acl) = &self.acl else {
+            return Ok(None);
+        };
+        let owner = Ownership {
+            uid: inode.uid(),
+            gid: inode.gid(),
+            mode: inode.mode(),
+        };
+        acl.descriptor(owner).map(Some).map_err(|e| {
+            tracing::warn!("security descriptor: {e}");
+            nt(STATUS_NOT_SUPPORTED)
+        })
     }
 
     /// Count client requests into `stats` (see `EXT4WIN_STATS`).
@@ -281,7 +318,7 @@ impl FileSystemContext for Driver {
     fn get_security_by_name(
         &self,
         file_name: &U16CStr,
-        _security_descriptor: Option<&mut [c_void]>,
+        security_descriptor: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> winfsp::Result<FileSecurity> {
         self.count(|s| {
@@ -297,11 +334,16 @@ impl FileSystemContext for Driver {
         let ino = self.resolve_components(&mut fs, &components)?;
         let name = components.last().cloned().unwrap_or_default();
         let inode: Inode = fs.read_inode(ino)?;
+        // Without descriptors a zero-sized one makes WinFsp skip access
+        // checks; with them Windows enforces the ext4 mode bits.
+        let descriptor = self.descriptor_for(&inode)?;
+        let size = descriptor.as_ref().map_or(0, |d| d.len());
+        if let (Some(out), Some(sd)) = (security_descriptor, &descriptor) {
+            copy_descriptor(out, sd);
+        }
         Ok(FileSecurity {
             reparse: false,
-            // No ACL support: a zero-sized descriptor makes WinFsp skip
-            // access checks, which matches what a Unix filesystem can offer.
-            sz_security_descriptor: 0,
+            sz_security_descriptor: size as u64,
             attributes: map::attributes_for(&inode, &name, self.hide_dotfiles),
         })
     }
@@ -433,6 +475,60 @@ impl FileSystemContext for Driver {
         if let Some(ctx) = context {
             let inode = fs.read_inode(ctx.ino)?;
             map::fill_file_info(file_info, &inode, ctx.ino, &ctx.name, self.hide_dotfiles);
+        }
+        Ok(())
+    }
+
+    fn get_security(
+        &self,
+        context: &Self::FileContext,
+        security_descriptor: Option<&mut [c_void]>,
+    ) -> winfsp::Result<u64> {
+        let mut fs = FsGuard::new(self.lock_fs());
+        let inode = fs.read_inode(context.ino)?;
+        let Some(sd) = self.descriptor_for(&inode)? else {
+            return Ok(0);
+        };
+        if let Some(out) = security_descriptor {
+            copy_descriptor(out, &sd);
+        }
+        Ok(sd.len() as u64)
+    }
+
+    fn set_security(
+        &self,
+        context: &Self::FileContext,
+        security_information: u32,
+        modification_descriptor: winfsp::filesystem::ModificationDescriptor,
+    ) -> winfsp::Result<()> {
+        let Some(acl) = &self.acl else {
+            return Err(nt(STATUS_NOT_SUPPORTED));
+        };
+        if self.read_only {
+            return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
+        }
+        let mut fs = FsGuard::new(self.lock_fs());
+        let mut inode = fs.read_inode(context.ino)?;
+        let current = Ownership {
+            uid: inode.uid(),
+            gid: inode.gid(),
+            mode: inode.mode(),
+        };
+        let updated = acl
+            .apply(
+                current,
+                security_information,
+                modification_descriptor.as_mut_ptr(),
+            )
+            .map_err(|e| {
+                tracing::warn!("set security: {e}");
+                nt(STATUS_INVALID_PARAMETER)
+            })?;
+        if updated != current {
+            inode.set_uid(updated.uid);
+            inode.set_gid(updated.gid);
+            inode.set_mode(updated.mode);
+            fs.write_inode(context.ino, &mut inode)?;
         }
         Ok(())
     }
