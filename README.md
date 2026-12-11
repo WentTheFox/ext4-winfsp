@@ -301,7 +301,12 @@ volume is found by UUID or label, so `/mnt/d` is only D: if the fstab says so),
 a bind mount leads where the bind points, and anything else is on this volume
 (so the drive must be mounted on a drive letter for those to resolve). Links to
 other machines (sshfs and the like) cannot be followed. A link to a folder is
-shown as a folder link.
+shown as a folder link, including a link that leads through other links (up to
+eight hops, as a loop guard). Links made from Windows (`mklink`) are stored the
+other way round: a relative target stays relative, `X:\...` on the mounted
+drive becomes `/...`, and another drive becomes its fstab mount point, or
+`/mnt/x` when the fstab does not name it. `installer/test-links.ps1` checks all
+of this, and awkward names, on a mounted image in CI.
 
 ## Limitations
 

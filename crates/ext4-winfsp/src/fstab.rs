@@ -141,6 +141,15 @@ impl LinkMap {
         map
     }
 
+    /// Where the Linux system mounted the Windows volume `drive` (`D:`), if
+    /// the fstab says.
+    pub fn mountpoint_of_drive(&self, drive: &str) -> Option<&Path> {
+        self.entries.iter().find_map(|e| match &e.target {
+            Target::Drive(d) if d.eq_ignore_ascii_case(drive) => Some(&e.mountpoint),
+            _ => None,
+        })
+    }
+
     pub fn set_entries(&mut self, mut entries: Vec<Entry>) {
         // Longest mount point first, so the most specific one wins.
         entries.sort_by_key(|e| std::cmp::Reverse(e.mountpoint.len()));

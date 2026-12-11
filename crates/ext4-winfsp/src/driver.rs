@@ -295,44 +295,77 @@ impl Driver {
 
     /// Whether the symlink `ino`, listed in directory `parent`, points at a
     /// directory.  Windows only follows a link to a folder if the link says it
-    /// is one (as NTFS directory symlinks do).  The target is looked up one
-    /// step at a time without following links on the way, so a link that
-    /// leads through another link, or off this volume and not to a Windows
-    /// folder, counts as a file.
+    /// is one (as NTFS directory symlinks do).  The target is walked one name
+    /// at a time, following any links met on the way (up to `MAX_LINK_HOPS`,
+    /// like Linux's own limit against loops).  A target on a Windows drive is
+    /// asked of Windows; one that leads nowhere counts as a file.
     fn link_is_dir(&self, fs: &mut FsGuard<'_>, parent: u32, ino: u32) -> bool {
-        let Ok(target) = fs.readlink(ino) else {
-            return false;
-        };
-        let (start, steps): (u32, Vec<Vec<u8>>) = if target.starts_with(b"/") {
-            match self.links.locate(&target) {
-                crate::fstab::Location::Volume(path) => (2, path),
-                crate::fstab::Location::Drive(drive, rest) => {
-                    let mut path = format!("{drive}\\");
-                    for (i, part) in rest.iter().enumerate() {
-                        if i > 0 {
-                            path.push('\\');
+        const MAX_LINK_HOPS: u32 = 8;
+        let mut cur = parent;
+        // Names still to walk, last one first.
+        let mut pending: Vec<Vec<u8>> = Vec::new();
+        let mut link = Some(ino);
+        let mut hops = 0;
+        loop {
+            if let Some(l) = link.take() {
+                hops += 1;
+                if hops > MAX_LINK_HOPS {
+                    return false;
+                }
+                let Ok(target) = fs.readlink(l) else {
+                    return false;
+                };
+                if target.starts_with(b"/") {
+                    match self.links.locate(&target) {
+                        crate::fstab::Location::Volume(path) => {
+                            cur = 2;
+                            pending.extend(path.into_iter().rev());
                         }
-                        path.push_str(&String::from_utf16_lossy(&map::name_from_ext4(part)));
+                        crate::fstab::Location::Drive(drive, rest) => {
+                            let mut path = format!("{drive}\\");
+                            let names = rest.iter().chain(pending.iter().rev());
+                            for (i, part) in names.enumerate() {
+                                if i > 0 {
+                                    path.push('\\');
+                                }
+                                path.push_str(&String::from_utf16_lossy(&map::name_from_ext4(
+                                    part,
+                                )));
+                            }
+                            return std::fs::metadata(path).is_ok_and(|m| m.is_dir());
+                        }
                     }
-                    return std::fs::metadata(path).is_ok_and(|m| m.is_dir());
+                } else {
+                    let names = target
+                        .split(|&b| b == b'/')
+                        .filter(|c| !c.is_empty() && *c != b".")
+                        .map(<[u8]>::to_vec);
+                    pending.extend(names.rev().collect::<Vec<_>>());
                 }
             }
-        } else {
-            let steps = target
-                .split(|&b| b == b'/')
-                .filter(|c| !c.is_empty() && *c != b".")
-                .map(<[u8]>::to_vec)
-                .collect();
-            (parent, steps)
-        };
-        let mut cur = start;
-        for step in &steps {
-            match fs.lookup(cur, step) {
-                Ok(Some(next)) => cur = next,
+            let Some(step) = pending.pop() else {
+                return fs.read_inode(cur).is_ok_and(|i| i.is_dir());
+            };
+            match fs.lookup(cur, &step) {
+                Ok(Some(next)) => match fs.read_inode(next) {
+                    Ok(i) if i.is_symlink() => link = Some(next),
+                    Ok(_) => cur = next,
+                    Err(_) => return false,
+                },
                 _ => return false,
             }
         }
-        fs.read_inode(cur).is_ok_and(|i| i.is_dir())
+    }
+
+    /// The Linux link text for a symlink reparse buffer Windows sent.
+    fn symlink_target_from(&self, buffer: &[u8]) -> winfsp::Result<Vec<u8>> {
+        let tag = buffer
+            .get(..4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        if tag != Some(map::IO_REPARSE_TAG_SYMLINK) {
+            return Err(nt(STATUS_NOT_SUPPORTED));
+        }
+        map::ext4_link_target(buffer, &self.links).ok_or_else(|| nt(STATUS_INVALID_PARAMETER))
     }
 
     /// Flag a link to a directory as a directory link.
@@ -679,7 +712,8 @@ impl FileSystemContext for Driver {
         let is_dir = create_options & FILE_DIRECTORY_FILE != 0;
 
         let ino = if extra_buffer_is_reparse_point {
-            let target = reparse_target(extra_buffer)?;
+            let buffer = extra_buffer.ok_or_else(|| nt(STATUS_INVALID_PARAMETER))?;
+            let target = self.symlink_target_from(buffer)?;
             fs.symlink(parent, &name, &target, self.uid, self.gid)?
         } else if is_dir {
             fs.mkdir(parent, &name, 0o755, self.uid, self.gid)?
@@ -1259,7 +1293,7 @@ impl FileSystemContext for Driver {
         if self.read_only {
             return Err(nt(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let target = reparse_target(Some(buffer))?;
+        let target = self.symlink_target_from(buffer)?;
         let mut fs = FsGuard::new(self.lock_fs());
         // Replace the placeholder regular file with a symlink.
         let _ = fs.unlink(context.parent, &context.name, context.ino);
@@ -1280,32 +1314,6 @@ impl FileSystemContext for Driver {
         fs.unlink(context.parent, &context.name, context.ino)?;
         Ok(())
     }
-}
-
-/// Extract the substitute name from a `REPARSE_DATA_BUFFER` symlink.
-fn reparse_target(buffer: Option<&[u8]>) -> winfsp::Result<Vec<u8>> {
-    let buf = buffer.ok_or_else(|| nt(STATUS_INVALID_PARAMETER))?;
-    if buf.len() < 8 + 12 {
-        return Err(nt(STATUS_INVALID_PARAMETER));
-    }
-    let tag = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-    if tag != map::IO_REPARSE_TAG_SYMLINK {
-        return Err(nt(STATUS_NOT_SUPPORTED));
-    }
-    let sub_off = u16::from_le_bytes(buf[8..10].try_into().unwrap()) as usize;
-    let sub_len = u16::from_le_bytes(buf[10..12].try_into().unwrap()) as usize;
-    let path_base = 8 + 12;
-    let start = path_base + sub_off;
-    let end = start + sub_len;
-    if end > buf.len() {
-        return Err(nt(STATUS_INVALID_PARAMETER));
-    }
-    let units: Vec<u16> = buf[start..end]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    let wide = U16CString::from_vec(units).map_err(|_| nt(STATUS_INVALID_PARAMETER))?;
-    Ok(map::name_to_ext4(&wide))
 }
 
 #[cfg(test)]

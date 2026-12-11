@@ -311,6 +311,88 @@ pub fn windows_link_target(target: &[u8], links: &LinkMap) -> (Vec<u16>, Vec<u16
     (substitute, print, false)
 }
 
+/// The Linux link text for a symlink Windows asks to create, the opposite of
+/// `windows_link_target`.  `None` when the buffer is not a symlink buffer.
+///
+/// * A relative target keeps its meaning with `/` separators.
+/// * An absolute `\??\X:\...` target on this volume's own drive becomes
+///   `/...`; on another drive it becomes that drive's mount point in the
+///   volume's fstab, or `/mnt/x` (the usual place) when the fstab does not say.
+pub fn ext4_link_target(buf: &[u8], links: &LinkMap) -> Option<Vec<u8>> {
+    if buf.len() < 20 || u32::from_le_bytes(buf[0..4].try_into().ok()?) != IO_REPARSE_TAG_SYMLINK {
+        return None;
+    }
+    let sub_off = u16::from_le_bytes(buf[8..10].try_into().ok()?) as usize;
+    let sub_len = u16::from_le_bytes(buf[10..12].try_into().ok()?) as usize;
+    let relative = u32::from_le_bytes(buf[16..20].try_into().ok()?) & 1 != 0;
+    let start = 20 + sub_off;
+    let units: Vec<u16> = buf
+        .get(start..start + sub_len)?
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let backslash = u16::from(b'\\');
+    let prefix: Vec<u16> = r"\??\".encode_utf16().collect();
+    let path = if !relative && units.starts_with(&prefix) {
+        &units[prefix.len()..]
+    } else {
+        &units[..]
+    };
+    let mut parts: Vec<&[u16]> = path
+        .split(|&u| u == backslash)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let step = |p: &[u16]| -> Vec<u8> {
+        if p == [u16::from(b'.'), u16::from(b'.')] {
+            b"..".to_vec()
+        } else {
+            units_to_ext4(p)
+        }
+    };
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    if relative {
+        names.extend(
+            parts
+                .iter()
+                .filter(|p| **p != [u16::from(b'.')])
+                .map(|p| step(p)),
+        );
+        return Some(if names.is_empty() {
+            b".".to_vec()
+        } else {
+            names.join(&b'/')
+        });
+    }
+    if let Some(first) = parts.first() {
+        if first.len() == 2 && first[1] == u16::from(b':') && first[0] < 0x80 {
+            let letter = (first[0] as u8 as char).to_ascii_uppercase();
+            if letter.is_ascii_alphabetic() {
+                let drive = format!("{letter}:");
+                if links.mount_root.as_deref() != Some(drive.as_str()) {
+                    match links.mountpoint_of_drive(&drive) {
+                        Some(mp) => names.extend(mp.iter().cloned()),
+                        None => {
+                            names.push(b"mnt".to_vec());
+                            names.push(letter.to_ascii_lowercase().to_string().into_bytes());
+                        }
+                    }
+                }
+                parts.remove(0);
+            }
+        }
+    }
+    names.extend(parts.iter().map(|p| step(p)));
+    let mut out = Vec::new();
+    for n in &names {
+        out.push(b'/');
+        out.extend_from_slice(n);
+    }
+    if out.is_empty() {
+        out.push(b'/');
+    }
+    Some(out)
+}
+
 /// The reparse buffer for a symlink (`IO_REPARSE_TAG_SYMLINK`).
 pub fn symlink_reparse_buffer(target: &[u8], links: &LinkMap) -> Vec<u8> {
     let (substitute, print, relative) = windows_link_target(target, links);
@@ -538,6 +620,43 @@ mod tests {
         assert_eq!(text(&sub), "\\??\\D:\\Games\\x.txt");
         assert_eq!(text(&print), "D:\\Games\\x.txt");
         assert!(!rel);
+    }
+
+    #[test]
+    fn links_made_on_windows_come_back_as_linux_paths() {
+        let l = links();
+        // What Windows would store reads back as the same Linux text.
+        for target in [
+            &b"../lib/libfoo.so.1"[..],
+            b"sub/dir/file",
+            b"../..",
+            b"/home/went/.steam/steam.pid",
+            b"/mnt/d/Backups/Claude/Linux/.claude.json",
+            b"a\xff/b",
+        ] {
+            let buf = symlink_reparse_buffer(target, &l);
+            let back = ext4_link_target(&buf, &l).unwrap();
+            // A bind mount resolves to the volume path it stands for.
+            let expect: &[u8] = if target.starts_with(b"/mnt/d/Backups") {
+                b"/home/went/Claude/Linux/.claude.json"
+            } else {
+                target
+            };
+            assert_eq!(back, expect, "{}", String::from_utf8_lossy(target));
+        }
+        // A drive with no fstab entry goes to the usual /mnt/<letter>.
+        let mut buf = symlink_reparse_buffer(b"x", &l);
+        let sub: Vec<u8> = "\\??\\Q:\\data\\f"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        buf.truncate(20);
+        buf.extend_from_slice(&sub);
+        buf[10..12].copy_from_slice(&(sub.len() as u16).to_le_bytes());
+        buf[8..10].copy_from_slice(&0u16.to_le_bytes());
+        buf[16..20].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(ext4_link_target(&buf, &l).unwrap(), b"/mnt/q/data/f");
+        assert!(ext4_link_target(b"junk", &l).is_none());
     }
 
     #[test]

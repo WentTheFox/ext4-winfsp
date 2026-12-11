@@ -582,6 +582,7 @@ fn cmd_mount(
         .unicode_on_disk(true)
         .persistent_acls(permissions)
         .named_streams(true)
+        .reparse_points(true)
         .read_only_volume(read_only)
         .flush_and_purge_on_cleanup(true)
         .filesystem_name(if sb.has_journal() { "ext4" } else { "ext2" });

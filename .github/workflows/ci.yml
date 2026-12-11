@@ -160,3 +160,26 @@ jobs:
       - name: Test the broker on a virtual disk
         shell: powershell
         run: ./installer/test-broker.ps1
+
+  # Symlinks and awkward names through a real mount: relative links, chains of
+  # links, absolute links placed by the volume's fstab, and names Windows
+  # reserves or forbids.  The runner is an administrator, which creating
+  # symlinks needs.
+  links:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install WinFsp
+        run: choco install winfsp --yes --no-progress
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release -p ext4-winfsp
+
+      - name: Test links and names on a mounted image
+        shell: powershell
+        run: ./installer/test-links.ps1
