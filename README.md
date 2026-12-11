@@ -274,7 +274,9 @@ cmd /c copy H:\work\note.txt C:\tmp\    # copies the attributes too
 ```
 
 An attribute's value has to fit in one block (about 4 KiB, less on a 1 KiB-block
-volume); a larger one fails as "disk full". Streams cannot be renamed.
+volume), the same limit Linux ext4 has without the `ea_inode` feature; a larger
+one fails as "disk full". Streams cannot be renamed, because WinFsp does not
+support that; copy the value to the new name and delete the old stream instead.
 
 **Hard links.** WinFsp has no request for creating one, so `mklink /H` and
 `fsutil hardlink create` cannot reach this filesystem. Ask the running mount
@@ -304,7 +306,9 @@ last goes.
   is not thread-safe.
 * POSIX ACLs (`system.posix_acl_access`) are carried along as attributes but not
   interpreted: Windows sees only the owner, group and other mode bits.
-* Attribute values are limited to one block, and a stream cannot be renamed.
+* An attribute value has to fit in one block, as on Linux ext4 without the
+  `ea_inode` feature. Streams cannot be renamed: WinFsp does not support
+  renaming a stream, so Windows refuses before the driver is asked.
 * Encrypted (`encrypt`) and casefolded images mount read-only; `fs-verity`
   files are read-only.
 * Rare journal setups: the obsolete v1 journal checksum is not written (such
