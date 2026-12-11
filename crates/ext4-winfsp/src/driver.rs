@@ -26,6 +26,7 @@ const STATUS_DISK_FULL: i32 = 0xC000_007Fu32 as i32;
 const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
 const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+const STATUS_NOT_A_REPARSE_POINT: i32 = 0xC000_0275u32 as i32;
 
 /// Copy a security descriptor into the buffer WinFsp provides, when it fits.
 /// WinFsp compares the size we report with its buffer and reports the
@@ -216,6 +217,9 @@ pub struct FileContext {
 }
 
 pub struct Driver {
+    /// Where this volume is mounted and what its fstab says is mounted
+    /// elsewhere; absolute symlink targets are translated through it.
+    links: crate::fstab::LinkMap,
     fs: std::sync::Arc<Mutex<Fs>>,
     hide_dotfiles: bool,
     uid: u32,
@@ -227,9 +231,51 @@ pub struct Driver {
 }
 
 impl Driver {
+    /// Tell the driver where it is mounted, so absolute symlink targets can
+    /// be pointed back at this volume.  Only a drive letter (`R:`) names it.
+    pub fn set_mount_point(&mut self, mountpoint: &str) {
+        let b = mountpoint.as_bytes();
+        let is_drive = b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && b[2..].iter().all(|&c| c == b'\\' || c == b'/');
+        self.links.mount_root =
+            is_drive.then(|| format!("{}:", (b[0] as char).to_ascii_uppercase()));
+    }
+
+    /// Read `/etc/fstab` from the volume: it says which other filesystems the
+    /// Linux system mounted, so links into them can be pointed at the right
+    /// Windows drive.  Missing or unreadable is not an error.
+    pub fn load_fstab(&mut self) {
+        let text = {
+            let mut fs = FsGuard::new(self.lock_fs());
+            let comps = vec![b"etc".to_vec(), b"fstab".to_vec()];
+            let Ok(ino) = self.resolve_components(&mut fs, &comps) else {
+                return;
+            };
+            let Ok(inode) = fs.read_inode(ino) else {
+                return;
+            };
+            let len = inode.size().min(256 << 10) as usize;
+            let Ok(mut file) = fs.open_file(ino, false) else {
+                return;
+            };
+            let mut buf = vec![0u8; len];
+            match file.read_at(0, &mut buf) {
+                Ok(n) => buf.truncate(n),
+                Err(_) => return,
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        let entries = crate::fstab::parse(&text, &crate::winvol::drive_for);
+        tracing::debug!("fstab: {} link mapping(s)", entries.len());
+        self.links.set_entries(entries);
+    }
+
     pub fn new(fs: Fs, hide_dotfiles: bool, uid: u32, gid: u32) -> Self {
         let read_only = fs.is_read_only();
         Self {
+            links: Default::default(),
             fs: std::sync::Arc::new(Mutex::new(fs)),
             hide_dotfiles,
             uid,
@@ -245,6 +291,62 @@ impl Driver {
     pub fn with_acl(mut self) -> Self {
         self.acl = Some(Acl::default());
         self
+    }
+
+    /// Whether the symlink `ino`, listed in directory `parent`, points at a
+    /// directory.  Windows only follows a link to a folder if the link says it
+    /// is one (as NTFS directory symlinks do).  The target is looked up one
+    /// step at a time without following links on the way, so a link that
+    /// leads through another link, or off this volume and not to a Windows
+    /// folder, counts as a file.
+    fn link_is_dir(&self, fs: &mut FsGuard<'_>, parent: u32, ino: u32) -> bool {
+        let Ok(target) = fs.readlink(ino) else {
+            return false;
+        };
+        let (start, steps): (u32, Vec<Vec<u8>>) = if target.starts_with(b"/") {
+            match self.links.locate(&target) {
+                crate::fstab::Location::Volume(path) => (2, path),
+                crate::fstab::Location::Drive(drive, rest) => {
+                    let mut path = format!("{drive}\\");
+                    for (i, part) in rest.iter().enumerate() {
+                        if i > 0 {
+                            path.push('\\');
+                        }
+                        path.push_str(&String::from_utf16_lossy(&map::name_from_ext4(part)));
+                    }
+                    return std::fs::metadata(path).is_ok_and(|m| m.is_dir());
+                }
+            }
+        } else {
+            let steps = target
+                .split(|&b| b == b'/')
+                .filter(|c| !c.is_empty() && *c != b".")
+                .map(<[u8]>::to_vec)
+                .collect();
+            (parent, steps)
+        };
+        let mut cur = start;
+        for step in &steps {
+            match fs.lookup(cur, step) {
+                Ok(Some(next)) => cur = next,
+                _ => return false,
+            }
+        }
+        fs.read_inode(cur).is_ok_and(|i| i.is_dir())
+    }
+
+    /// Flag a link to a directory as a directory link.
+    fn mark_dir_link(
+        &self,
+        fs: &mut FsGuard<'_>,
+        parent: u32,
+        ino: u32,
+        inode: &Inode,
+        info: &mut FileInfo,
+    ) {
+        if inode.is_symlink() && self.link_is_dir(fs, parent, ino) {
+            info.file_attributes |= map::FILE_ATTRIBUTE_DIRECTORY;
+        }
     }
 
     /// Describe an open stream: the file's times, the stream's own size.
@@ -394,6 +496,24 @@ impl Driver {
         Ok((parent, name))
     }
 
+    /// Whether any component of the path, the last one included, is a
+    /// symlink.  Looks each one up without following it.
+    fn path_has_symlink(&self, fs: &mut FsGuard<'_>, components: &[Vec<u8>]) -> bool {
+        let mut cur = 2;
+        for component in components {
+            match fs.lookup(cur, component) {
+                Ok(Some(next)) => {
+                    if fs.read_inode(next).is_ok_and(|i| i.is_symlink()) {
+                        return true;
+                    }
+                    cur = next;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn context_for(
         &self,
         fs: &mut FsGuard<'_>,
@@ -422,8 +542,24 @@ impl FileSystemContext for Driver {
         &self,
         file_name: &U16CStr,
         security_descriptor: Option<&mut [c_void]>,
-        _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
+        reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> winfsp::Result<FileSecurity> {
+        // Windows follows a relative symlink only if the file system rewrites
+        // the path: WinFsp walks the path prefixes and asks
+        // `get_reparse_point_by_name` about each one.  That costs a lock and a
+        // path walk per prefix, on every open, so it is only worth doing for
+        // the rare path that actually passes through a symlink.
+        let on_a_link = {
+            let (base, _) = map::split_stream(file_name);
+            let components = map::path_to_components(&base);
+            let mut fs = FsGuard::new(self.lock_fs());
+            self.path_has_symlink(&mut fs, &components)
+        };
+        if on_a_link {
+            if let Some(security) = reparse_point_resolver(file_name) {
+                return Ok(security);
+            }
+        }
         self.count(|s| {
             s.security_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -457,7 +593,16 @@ impl FileSystemContext for Driver {
             attributes: if stream.is_some() {
                 map::FILE_ATTRIBUTE_NORMAL
             } else {
-                map::attributes_for(&inode, &name, self.hide_dotfiles)
+                let mut attrs = map::attributes_for(&inode, &name, self.hide_dotfiles);
+                if inode.is_symlink() {
+                    let parent = components
+                        .split_last()
+                        .map_or(Ok(2), |(_, dir)| self.resolve_components(&mut fs, dir))?;
+                    if self.link_is_dir(&mut fs, parent, ino) {
+                        attrs |= map::FILE_ATTRIBUTE_DIRECTORY;
+                    }
+                }
+                attrs
             },
         })
     }
@@ -496,6 +641,7 @@ impl FileSystemContext for Driver {
             return Ok(ctx);
         }
         map::fill_file_info(file_info.as_mut(), &inode, ino, &name, self.hide_dotfiles);
+        self.mark_dir_link(&mut fs, parent, ino, &inode, file_info.as_mut());
         self.context_for(&mut fs, ino, parent, name)
     }
 
@@ -687,6 +833,7 @@ impl FileSystemContext for Driver {
             &context.name,
             self.hide_dotfiles,
         );
+        self.mark_dir_link(&mut fs, context.parent, context.ino, &inode, file_info);
         Ok(())
     }
 
@@ -758,6 +905,13 @@ impl FileSystemContext for Driver {
                     entry.ino,
                     &entry.name,
                     self.hide_dotfiles,
+                );
+                self.mark_dir_link(
+                    &mut fs,
+                    context.ino,
+                    entry.ino,
+                    &inode,
+                    info.file_info_mut(),
                 );
                 let wide = U16CString::from_vec(map::name_from_ext4(&entry.name))
                     .map_err(|_| nt(STATUS_INVALID_PARAMETER))?;
@@ -1066,8 +1220,13 @@ impl FileSystemContext for Driver {
         let mut fs = FsGuard::new(self.lock_fs());
         let components = map::path_to_components(file_name);
         let ino = self.resolve_components(&mut fs, &components)?;
+        // WinFsp asks about every prefix of a path, nearly all of them plain
+        // files and directories.
+        if !fs.read_inode(ino)?.is_symlink() {
+            return Err(nt(STATUS_NOT_A_REPARSE_POINT));
+        }
         let target = fs.readlink(ino)?;
-        let data = map::symlink_reparse_buffer(&target);
+        let data = map::symlink_reparse_buffer(&target, &self.links);
         if buffer.len() < data.len() {
             return Err(nt(STATUS_BUFFER_TOO_SMALL));
         }
@@ -1083,7 +1242,7 @@ impl FileSystemContext for Driver {
     ) -> winfsp::Result<u64> {
         let mut fs = FsGuard::new(self.lock_fs());
         let target = fs.readlink(context.ino)?;
-        let data = map::symlink_reparse_buffer(&target);
+        let data = map::symlink_reparse_buffer(&target, &self.links);
         if buffer.len() < data.len() {
             return Err(nt(STATUS_BUFFER_TOO_SMALL));
         }

@@ -3,7 +3,9 @@
 mod acl;
 mod control;
 mod driver;
+mod fstab;
 mod map;
+mod winvol;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -547,6 +549,8 @@ fn cmd_mount(
     let journaling = fs.journaling();
     let sb = fs.superblock().clone();
     let mut driver = Driver::new(fs, hide_dotfiles, uid, gid);
+    driver.set_mount_point(mountpoint);
+    driver.load_fstab();
     if permissions {
         // The ids this mount presents as "you" stand for the account running
         // it; explicit mappings win over that.

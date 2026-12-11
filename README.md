@@ -91,6 +91,9 @@ the installed driver.
   CLI:
   * ext4 names are UTF-8; invalid bytes and Windows-illegal characters map to the
     private-use area (`U+F000 + byte`, the Cygwin/WSL convention), reversibly.
+    So do trailing dots and spaces, the first letter of a reserved device name
+    (`CON`, `NUL.txt`, `COM1`: on an ordinary path Windows would open the device
+    instead of the file) and a real private-use character in that range.
   * ext4 seconds/nanoseconds (including the extra-epoch bits) ↔ FILETIME.
   * inode number = file index; hard link counts are reported.
   * symlinks are `IO_REPARSE_TAG_SYMLINK` reparse points.
@@ -289,6 +292,16 @@ ext4win link H:\data\report.pdf H:\data\report-copy.pdf
 Both names must be on the same mount; folders cannot be linked. Existing hard
 links are reported and kept, and deleting one name keeps the data until the
 last goes.
+
+**Symlinks.** Windows is told where a link points in its own terms, because
+ext4 stores the text exactly as `ln -s` was given it. A relative link keeps its
+meaning (`/` becomes `\`). An absolute link is placed using the volume's own
+`/etc/fstab`: a path under an NTFS, FAT or exFAT mount leads to that drive (the
+volume is found by UUID or label, so `/mnt/d` is only D: if the fstab says so),
+a bind mount leads where the bind points, and anything else is on this volume
+(so the drive must be mounted on a drive letter for those to resolve). Links to
+other machines (sshfs and the like) cannot be followed. A link to a folder is
+shown as a folder link.
 
 ## Limitations
 
