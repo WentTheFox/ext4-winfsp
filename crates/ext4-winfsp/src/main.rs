@@ -1,6 +1,7 @@
 //! `ext4win`: mount ext4 filesystems on Windows.
 
 mod acl;
+mod control;
 mod driver;
 mod map;
 
@@ -72,6 +73,16 @@ enum Command {
         /// to every Windows user (the behaviour before permissions existed).
         #[arg(long)]
         no_permissions: bool,
+    },
+    /// Give an existing file a second name on a mounted ext4 volume.
+    ///
+    /// Windows has no request for hard links that a filesystem like this one
+    /// can receive, so the running mount is asked directly.
+    Link {
+        /// The file that already exists.
+        existing: PathBuf,
+        /// The new name, in an existing folder of the same mount.
+        new: PathBuf,
     },
     /// Stop a mounted filesystem cleanly (flushes and marks it clean).
     Unmount {
@@ -229,6 +240,7 @@ fn main() -> Result<()> {
                 !no_permissions,
             )
         }
+        Command::Link { existing, new } => cmd_link(&existing, &new),
         Command::Unmount { pid } => cmd_unmount(pid),
     }
 }
@@ -570,11 +582,15 @@ fn cmd_mount(
         .flush_and_purge_on_cleanup(true)
         .filesystem_name(if sb.has_journal() { "ext4" } else { "ext2" });
 
+    let shared_fs = driver.shared_fs();
     let mut host =
         FileSystemHost::new(volume_params, driver).context("WinFsp initialisation failed")?;
     host.mount(mountpoint)
         .with_context(|| format!("cannot mount on {mountpoint}"))?;
 
+    if let Err(e) = control::serve(shared_fs, mountpoint_root(mountpoint)) {
+        tracing::warn!("hard links will not be available: {e:#}");
+    }
     let stop = stop_signals();
     let pid = std::process::id();
     println!(
@@ -654,6 +670,32 @@ fn create_stop_event() -> Option<windows_sys::Win32::Foundation::HANDLE> {
     let name = wide_name(&stop_event_name(std::process::id()));
     let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
     (!handle.is_null()).then_some(handle)
+}
+
+/// `ext4win link EXISTING NEW`: try each running mount until one owns the paths.
+fn cmd_link(existing: &Path, new: &Path) -> Result<()> {
+    // Not `canonicalize`: it asks the volume for its final path, which a
+    // WinFsp volume cannot answer.  The mount checks that the files exist.
+    let existing = std::path::absolute(existing).context("cannot resolve the existing path")?;
+    let new = std::path::absolute(new).context("cannot resolve the new path")?;
+    let (existing, new) = (existing.to_string_lossy(), new.to_string_lossy());
+
+    let mounts = running_mounts();
+    if mounts.is_empty() {
+        bail!("no mounted ext4win process found");
+    }
+    let mut last = None;
+    for pid in mounts {
+        match control::request_link(pid, &existing, &new) {
+            Ok(()) => {
+                println!("linked {new} -> {existing}");
+                return Ok(());
+            }
+            // "not on this mount" from one mount is not final: another may own it.
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("at least one mount was tried"))
 }
 
 fn cmd_unmount(pid: Option<u32>) -> Result<()> {
@@ -751,6 +793,14 @@ fn ensure_winfsp_dll() -> Result<()> {
         bail!("cannot load winfsp-x64.dll; install WinFsp or put the DLL next to ext4win.exe");
     }
     Ok(())
+}
+
+/// The mount point as a path prefix: `X:` for a drive letter, the directory
+/// otherwise.
+fn mountpoint_root(mountpoint: &str) -> String {
+    std::path::absolute(mountpoint)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| mountpoint.to_string())
 }
 
 fn volume_serial(sb: &Superblock) -> u32 {

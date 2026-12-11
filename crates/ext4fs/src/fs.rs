@@ -1165,6 +1165,42 @@ impl Fs {
         result
     }
 
+    /// Add another name for an existing file.
+    ///
+    /// Directories cannot be hard linked, and a name that is already taken is
+    /// an error.  The file keeps one inode, so the new name and the old share
+    /// their contents and every later change.
+    pub fn hard_link(&mut self, parent: u32, name: &[u8], ino: u32) -> Result<()> {
+        // ext4 stores the link count in 16 bits and reserves the top for
+        // "too many"; stay well below it.
+        const MAX_LINKS: u16 = 65_000;
+        self.require_rw()?;
+        self.op(|fs| {
+            let mut inode = fs.read_inode(ino)?;
+            if inode.is_dir() {
+                return Err(Error::Invalid("a directory cannot be hard linked".into()));
+            }
+            if inode.links_count() >= MAX_LINKS {
+                return Err(Error::Invalid("the file has too many links".into()));
+            }
+            if fs.lookup(parent, name)?.is_some() {
+                return Err(Error::Exists);
+            }
+            let file_type = match inode.file_type() {
+                t if t == sys::LINUX_S_IFLNK => sys::EXT2_FT_SYMLINK,
+                t if t == sys::LINUX_S_IFCHR => sys::EXT2_FT_CHRDEV,
+                t if t == sys::LINUX_S_IFBLK => sys::EXT2_FT_BLKDEV,
+                t if t == sys::LINUX_S_IFIFO => sys::EXT2_FT_FIFO,
+                t if t == sys::LINUX_S_IFSOCK => sys::EXT2_FT_SOCK,
+                _ => sys::EXT2_FT_REG_FILE,
+            };
+            fs.link(parent, name, ino, file_type)?;
+            inode.set_links_count(inode.links_count() + 1);
+            inode.set_ctime(Timestamp::now());
+            fs.write_inode(ino, &mut inode)
+        })
+    }
+
     // ---- attributes --------------------------------------------------------
 
     /// Resize a file, freeing or allocating blocks as needed.

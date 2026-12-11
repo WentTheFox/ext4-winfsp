@@ -198,7 +198,7 @@ pub struct FileContext {
 }
 
 pub struct Driver {
-    fs: Mutex<Fs>,
+    fs: std::sync::Arc<Mutex<Fs>>,
     hide_dotfiles: bool,
     uid: u32,
     gid: u32,
@@ -212,7 +212,7 @@ impl Driver {
     pub fn new(fs: Fs, hide_dotfiles: bool, uid: u32, gid: u32) -> Self {
         let read_only = fs.is_read_only();
         Self {
-            fs: Mutex::new(fs),
+            fs: std::sync::Arc::new(Mutex::new(fs)),
             hide_dotfiles,
             uid,
             gid,
@@ -315,6 +315,14 @@ impl Driver {
             tracing::warn!("security descriptor: {e}");
             nt(STATUS_NOT_SUPPORTED)
         })
+    }
+
+    /// The filesystem, for code that works on it outside WinFsp's requests.
+    ///
+    /// Weak, so that holding it never keeps the filesystem from being closed
+    /// when the mount ends.
+    pub fn shared_fs(&self) -> std::sync::Weak<Mutex<Fs>> {
+        std::sync::Arc::downgrade(&self.fs)
     }
 
     /// Count client requests into `stats` (see `EXT4WIN_STATS`).
