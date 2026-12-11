@@ -27,7 +27,8 @@ ext4win unmount                       # stop the running mount (Ctrl+C works too
 | 1 | read-only mount, directory/file reads, symlinks, disk backend | done |
 | 2 | create/write/truncate/rename/delete/mkdir/symlink, dirty-volume model | done |
 | 3 | jbd2 transactional writes and replay, batching, read-ahead | done |
-| 4 | xattrs as streams, >1 dispatcher thread, installer | not started |
+| 4 | permissions, xattrs as streams, hard links, installer + broker | done |
+| 5 | >1 dispatcher thread, broker agent and tray UI | not started |
 
 The `ext4fs` crate and its write path are covered by tests that run `e2fsck -fn`
 after every scripted operation, on ext2, ext3, ext4, 1 KiB-block, no-64bit,
@@ -185,11 +186,12 @@ session and writes every metadata change as a real JBD2 transaction:
   Rust; **replay** reuses e2fsprogs' own code (`debugfs/journal.c` plus
   `e2fsck/recovery.c` and `revoke.c`, compiled into `ext2fs_journal`), the same
   way fuse2fs does.
-* **One transaction at a time** — each commit is written to the log and
-  immediately checkpointed, so the log never holds more than one transaction
-  and no revoke records are needed. The log entry stays valid until the
-  checkpoint is complete, which is what makes a crash mid-checkpoint
-  recoverable.
+* **Commits and checkpoints** — each commit is durable as soon as its log entry
+  is written. Writing the blocks to their final places (the checkpoint) is
+  deferred and batched, at most 16 MiB held in memory, and the log is only
+  emptied when it wraps, when a direct data write would hit a block the log
+  still carries, or at unmount. Until then the log, not the disk proper, holds
+  the newest metadata, and a crash replays it.
 * **Data blocks bypass the log** (ext4's default `data=ordered`): file contents
   go straight to their final blocks, but are flushed before the metadata
   transaction that points at them commits. Block-level metadata (bitmaps, inode
