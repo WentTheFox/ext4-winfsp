@@ -1073,6 +1073,20 @@ fn power_loss_sweep_committed_image_other_workload() {
     sweep("crash-small.img.gz", 12, 90);
 }
 
+/// `meta_bg` moves the group descriptors around.  The metadata map used to
+/// give up on it, and everything written during a file write was then treated
+/// as file data and skipped the journal, so a new size could reach the disk
+/// before the data it described.
+#[test]
+fn power_loss_sweep_meta_bg_committed_image() {
+    sweep("crash-small-metabg.img.gz", 21, 60);
+}
+
+#[test]
+fn power_loss_sweep_meta_bg_committed_image_other_workload() {
+    sweep("crash-small-metabg.img.gz", 22, 90);
+}
+
 /// Many more workloads and image layouts.  Slow (minutes); run with
 /// `cargo test -p ext4fs --test crash_sweep -- --ignored`.
 #[test]

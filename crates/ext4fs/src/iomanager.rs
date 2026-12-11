@@ -437,21 +437,19 @@ struct MetadataMap {
     itable_blocks: u64,
     /// Per group: (block bitmap, inode bitmap, inode table) locations.
     groups: Vec<(u64, u64, u64)>,
+    /// Group descriptor blocks, which with `meta_bg` sit at the start of
+    /// certain groups instead of right after the superblock.
+    descriptor_blocks: std::collections::HashSet<u64>,
 }
 
 impl MetadataMap {
-    /// Build the map from an open filesystem.  Returns `None` for layouts this
-    /// simple model does not describe (`meta_bg`), in which case the caller
-    /// must journal everything.
+    /// Build the map from an open filesystem.  Returns `None` only when the
+    /// geometry is unusable, in which case the caller journals everything.
     unsafe fn new(fs: sys::ext2_filsys) -> Option<Self> {
         if fs.is_null() || (*fs).super_.is_null() {
             return None;
         }
-        const INCOMPAT_META_BG: u32 = 0x10;
         let sb = (*fs).super_;
-        if (*sb).s_feature_incompat & INCOMPAT_META_BG != 0 {
-            return None;
-        }
         let bs = (*fs).blocksize as u64;
         let first_data_block = (*sb).s_first_data_block as u64;
         let blocks_per_group = (*sb).s_blocks_per_group as u64;
@@ -483,6 +481,9 @@ impl MetadataMap {
             bitmap_blocks: (blocks_per_group / 8).div_ceil(bs).max(1),
             itable_blocks: (inodes_per_group * inode_size).div_ceil(bs),
             groups: Vec::with_capacity(groups as usize),
+            descriptor_blocks: (0..desc_blocks as u32)
+                .map(|i| sys::ext2fs_descriptor_block_loc2(fs, first_data_block, i))
+                .collect(),
         };
         for group in 0..groups {
             map.groups.push((
@@ -495,7 +496,10 @@ impl MetadataMap {
     }
 
     fn contains(&self, block: u64) -> bool {
-        if block < self.gdt_end || block >= self.blocks_count {
+        if block < self.gdt_end
+            || block >= self.blocks_count
+            || self.descriptor_blocks.contains(&block)
+        {
             return true;
         }
         let group = (block - self.first_data_block) / self.blocks_per_group;
@@ -701,7 +705,9 @@ impl ChannelState {
             (Some(tx), bs) if bs != 0 => {
                 let metadata = self.metadata.clone();
                 tx.write(&mut self.backend, bs, offset, buf, move |block| {
-                    is_data && !metadata.as_ref().is_some_and(|map| map.contains(block))
+                    // Without a map nothing can be told apart, so nothing may
+                    // skip the journal.
+                    is_data && metadata.as_ref().is_some_and(|map| !map.contains(block))
                 })
             }
             _ => self.backend.write_all_at(offset, buf),
@@ -1191,10 +1197,11 @@ pub unsafe fn end_data(fs: sys::ext2_filsys) {
 /// `fs` must be an open filesystem that uses this io_manager.
 pub unsafe fn mark_data(fs: sys::ext2_filsys, block: u64) {
     if let Some(state) = state_of(fs) {
+        // No map means nothing can be told apart: treat the block as metadata.
         let is_metadata = state
             .metadata
             .as_ref()
-            .is_some_and(|map| map.contains(block));
+            .map_or(true, |map| map.contains(block));
         if let Some(tx) = state.transaction.as_mut() {
             if !is_metadata && tx.blocks.contains_key(&block) {
                 tx.data.insert(block);

@@ -307,12 +307,6 @@ last goes.
   but the last seconds of writes may be lost). Committed metadata is written to
   its final place in batches (at most 16 MiB held), so the log, not the disk
   proper, is what holds the newest changes until then.
-* **Crash recovery on `meta_bg` volumes is not trustworthy yet.** The exhaustive
-  power-loss test passes on every image layout it covers except `meta_bg` (an
-  uncommon layout), where recovery can leave a state that matches no point in
-  the history. `ext4win info` lists the
-  features; avoid read/write use of a `meta_bg` volume you cannot afford to
-  repair with `e2fsck`.
 * All operations go through one serialized dispatcher thread, because libext2fs
   is not thread-safe.
 
