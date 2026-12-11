@@ -290,27 +290,27 @@ last goes.
 
 ## Limitations
 
-* **Journal checksum v1 is not written** (it is ancient and transaction-wide);
-  such images fall back to plain synchronous writes with a warning. External
-  journals are not supported.
-* POSIX ACLs (`system.posix_acl_access`) are carried along as attributes but not
-  interpreted: Windows sees only the owner, group and other mode bits.
-* Encrypted (`encrypt`) and casefolded images mount read-only; `fs-verity`
-  files are read-only.
-* Attribute values are limited to one block, and a stream cannot be renamed.
-* Raw disks are opened by a privileged broker (see above) so a normal user can
-  mount them; without it the mount process itself has to be elevated. The
-  driver parses MBR/GPT itself and needs the partition number.
-* `ext4win unmount` (or `unmount <pid>`) stops a mount through a named event;
-  Ctrl+C also stops it. Both flush everything and mark the volume clean. If the
-  process is killed instead, the volume stays marked dirty with a replayable
-  log, and the next read/write mount replays it. **Unmount before unplugging a
-  USB drive**: pulling a mounted filesystem is treated as a crash (recoverable,
-  but the last seconds of writes may be lost). Committed metadata is written to
-  its final place in batches (at most 16 MiB held), so the log, not the disk
-  proper, is what holds the newest changes until then.
+* **Unmount before unplugging a USB drive** (`ext4win unmount`, or Ctrl+C). Both
+  flush everything and mark the volume clean. A killed process or a pulled
+  stick is treated as a crash: the volume stays marked dirty with a replayable
+  log and the next read/write mount replays it, but the last seconds of writes
+  may be lost. Committed metadata reaches its final place in batches (at most
+  16 MiB held), so the log, not the disk proper, holds the newest changes until
+  then.
+* **Raw disks need the broker, or elevation.** The privileged broker (see above)
+  lets a normal user mount a partition; without it the mount process has to be
+  elevated. The driver parses MBR/GPT itself and needs the partition number.
 * All operations go through one serialized dispatcher thread, because libext2fs
   is not thread-safe.
+* POSIX ACLs (`system.posix_acl_access`) are carried along as attributes but not
+  interpreted: Windows sees only the owner, group and other mode bits.
+* Attribute values are limited to one block, and a stream cannot be renamed.
+* Encrypted (`encrypt`) and casefolded images mount read-only; `fs-verity`
+  files are read-only.
+* Rare journal setups: the obsolete v1 journal checksum is not written (such
+  images fall back to plain synchronous writes with a warning), and external
+  journals are not supported. Journals made by current `mke2fs` (v2/v3
+  checksums, or none) are fully supported.
 
 ## Tests
 
