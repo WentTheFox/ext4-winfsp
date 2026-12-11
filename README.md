@@ -240,31 +240,79 @@ On an SSD image the same build does 200 tiny files in 389 ms (13.4 s before
 commit batching), reads at ~1 GB/s and copies at ~35 MB/s (that disk's own write
 speed), so the remaining large-file limit is the device, not the driver.
 
-## Limitations (v1)
+## Permissions, streams and links
+
+**Permissions.** Windows enforces the ext4 owner and mode bits. Each file gets
+a security descriptor built from its uid, gid and mode, so a file that is
+`0600` and owned by someone else is denied to you, and `icacls`, `takeown` and
+Explorer's Security tab turn into chmod and chown. A Windows account is not an
+ext4 uid, so a table says who is who:
+
+```powershell
+ext4win mount --disk 2 --partition 2 H: --uid 1000 --gid 1000
+ext4win mount --disk 2 --partition 2 H: --uid 1000 --uid-map 0=Administrators --uid-map 1001=S-1-5-21-...
+```
+
+`--uid` and `--gid` stand for the account that runs the mount (new files get
+that owner), and `--uid-map ID=ACCOUNT` (a name or a SID, repeatable) adds
+others. Ids left out get SIDs no account has, so only the "other" bits reach
+them; root-owned files are therefore read-only to you unless you map 0.
+`--no-permissions` goes back to showing every file as open to every user.
+When the owner and group are one account (a private group, uid 1000 gid 1000)
+their entries merge in a Windows ACL, so changing the owner's permissions
+leaves the group bits as they were.
+
+**Extended attributes are alternate data streams.** `file:name` is the ext4
+attribute `name` of `file` (files and folders):
+
+```powershell
+Set-Content H:\work\note.txt -Stream user.origin -Value 'from the laptop'
+Get-Item H:\work\note.txt -Stream *      # the file's data, then each attribute
+cmd /c copy H:\work\note.txt C:\tmp\    # copies the attributes too
+```
+
+An attribute's value has to fit in one block (about 4 KiB, less on a 1 KiB-block
+volume); a larger one fails as "disk full". Streams cannot be renamed.
+
+**Hard links.** WinFsp has no request for creating one, so `mklink /H` and
+`fsutil hardlink create` cannot reach this filesystem. Ask the running mount
+instead:
+
+```powershell
+ext4win link H:\data\report.pdf H:\data\report-copy.pdf
+```
+
+Both names must be on the same mount; folders cannot be linked. Existing hard
+links are reported and kept, and deleting one name keeps the data until the
+last goes.
+
+## Limitations
 
 * **Journal checksum v1 is not written** (it is ancient and transaction-wide);
   such images fall back to plain synchronous writes with a warning. External
   journals are not supported.
-* **ACLs are not synthesized.** `get_security_by_name` returns a zero-length
-  descriptor, which makes WinFsp skip access checks. `--uid`/`--gid` only set
-  ownership of newly created files.
-* `--uid-map` is not implemented yet.
+* POSIX ACLs (`system.posix_acl_access`) are carried along as attributes but not
+  interpreted: Windows sees only the owner, group and other mode bits.
 * Encrypted (`encrypt`) and casefolded images mount read-only; `fs-verity`
   files are read-only.
-* Hard-link creation is not exposed (WinFsp has no API for it); existing hard
-  links are reported correctly and preserved.
-* xattrs are preserved untouched but not exposed as alternate data streams.
-* The raw-disk backend needs an elevated process and a partition number; the
-  driver parses MBR/GPT itself. A single partition can instead be passed as a
-  volume handle (`\\.\G:`), which Windows lets the interactive user open
-  without elevation; the driver then does read-modify-write for the unaligned
-  metadata writes raw volumes reject.
+* Attribute values are limited to one block, and a stream cannot be renamed.
+* Raw disks are opened by a privileged broker (see above) so a normal user can
+  mount them; without it the mount process itself has to be elevated. The
+  driver parses MBR/GPT itself and needs the partition number.
 * `ext4win unmount` (or `unmount <pid>`) stops a mount through a named event;
   Ctrl+C also stops it. Both flush everything and mark the volume clean. If the
   process is killed instead, the volume stays marked dirty with a replayable
   log, and the next read/write mount replays it. **Unmount before unplugging a
   USB drive**: pulling a mounted filesystem is treated as a crash (recoverable,
-  but the last seconds of writes may be lost).
+  but the last seconds of writes may be lost). Committed metadata is written to
+  its final place in batches (at most 16 MiB held), so the log, not the disk
+  proper, is what holds the newest changes until then.
+* **Crash recovery on `meta_bg` volumes is not trustworthy yet.** The exhaustive
+  power-loss test passes on every image layout it covers except `meta_bg` (an
+  uncommon layout), where recovery can leave a state that matches no point in
+  the history. `ext4win info` lists the
+  features; avoid read/write use of a `meta_bg` volume you cannot afford to
+  repair with `e2fsck`.
 * All operations go through one serialized dispatcher thread, because libext2fs
   is not thread-safe.
 
