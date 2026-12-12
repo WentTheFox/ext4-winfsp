@@ -928,8 +928,9 @@ fn registry_string(subkey: &str, value: &str) -> Option<String> {
 // ---- Explorer drive icon ---------------------------------------------------
 //
 // Explorer shows a generic drive glyph for every mount.  To mark ours as
-// ext4 we take the system's own drive icon at mount time (extracted from
-// C:\ on this machine, so no Microsoft artwork is shipped or redistributed),
+// ext4 we take the system's own drive icon for the target letter at mount
+// time (extracted on this machine, so no Microsoft artwork is shipped or
+// redistributed; C:\ is only a fallback source),
 // composite a small penguin badge onto its lower-right corner, and point
 // Explorer's per-user DriveIcons entry for the letter at the result.  The
 // badge is drawn here from primitive shapes — a generic penguin silhouette,
@@ -957,11 +958,70 @@ fn drive_icon_path(letter: char) -> Option<PathBuf> {
 
 const DRIVE_ICONS_KEY: &str = r"Software\Classes\Applications\Explorer.exe\Drives";
 
+/// The current per-user DefaultIcon value for `letter`, if any.
+fn default_icon_value(letter: char) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+
+    let subkey = wide_nul(&format!(r"{DRIVE_ICONS_KEY}\{letter}\DefaultIcon"));
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: valid key name and out pointer.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+        return None;
+    }
+    let mut size = 0u32;
+    // SAFETY: size query with a null buffer; null name reads the (Default) value.
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    let mut buf = vec![0u16; (size as usize) / 2 + 1];
+    let mut written = (buf.len() * 2) as u32;
+    let rc = if rc == 0 && size > 0 {
+        // SAFETY: buffer sized by the query.
+        unsafe {
+            RegQueryValueExW(
+                hkey,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut written,
+            )
+        }
+    } else {
+        rc
+    };
+    // SAFETY: ours.
+    unsafe { RegCloseKey(hkey) };
+    (rc == 0).then(|| {
+        String::from_utf16_lossy(&buf)
+            .trim_end_matches('\0')
+            .to_string()
+    })
+}
+
 /// Point Explorer at our generated icon for `letter`.  Existing Explorer
-/// windows keep their cached icon; new ones pick this up.
+/// windows keep their cached icon; new ones pick this up.  Idempotent: if
+/// the registry already points at our generated file (e.g. a previous
+/// mount process was killed before it could clean up), do nothing rather
+/// than extracting our own badged icon and drawing over it again.
 fn apply_drive_icon(letter: char) -> Result<()> {
     let path = drive_icon_path(letter).context("LOCALAPPDATA is not set")?;
-    let ico = build_drive_icon().context("cannot extract the system drive icon")?;
+    if path.exists()
+        && default_icon_value(letter)
+            .is_some_and(|v| v.eq_ignore_ascii_case(&path.to_string_lossy()))
+    {
+        return Ok(());
+    }
+    let ico = build_drive_icon(letter).context("cannot extract the system drive icon")?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1018,56 +1078,15 @@ fn set_default_icon(letter: char, path: &Path) -> Result<()> {
 /// the icon we generated (the user may have set their own since).
 fn remove_drive_icon(letter: char) {
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegDeleteKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_ALL_ACCESS, KEY_READ,
+        RegDeleteKeyExW, HKEY_CURRENT_USER, KEY_ALL_ACCESS,
     };
 
     let Some(path) = drive_icon_path(letter) else {
         return;
     };
-    let subkey = wide_nul(&format!(r"{DRIVE_ICONS_KEY}\{letter}\DefaultIcon"));
-    let mut hkey: HKEY = std::ptr::null_mut();
-    // SAFETY: valid key name and out pointer.
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+    let Some(current) = default_icon_value(letter) else {
         return;
-    }
-    let mut size = 0u32;
-    // SAFETY: size query with a null buffer; null name reads the (Default) value.
-    let rc = unsafe {
-        RegQueryValueExW(
-            hkey,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut size,
-        )
     };
-    let mut buf = vec![0u16; (size as usize) / 2 + 1];
-    let mut written = (buf.len() * 2) as u32;
-    let rc = if rc == 0 && size > 0 {
-        // SAFETY: buffer sized by the query.
-        unsafe {
-            RegQueryValueExW(
-                hkey,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut written,
-            )
-        }
-    } else {
-        rc
-    };
-    // SAFETY: ours.
-    unsafe { RegCloseKey(hkey) };
-    if rc != 0 {
-        return;
-    }
-    let current = String::from_utf16_lossy(&buf)
-        .trim_end_matches('\0')
-        .to_string();
     if !current.eq_ignore_ascii_case(&path.to_string_lossy()) {
         return;
     }
@@ -1078,9 +1097,9 @@ fn remove_drive_icon(letter: char) {
 
 /// Build a multi-size .ico: the system drive icon with our badge composited
 /// at each size.  BGRA pixels, top-down.
-fn build_drive_icon() -> Option<Vec<u8>> {
-    let large = extract_system_drive_icon(false)?;
-    let small = extract_system_drive_icon(true);
+fn build_drive_icon(letter: char) -> Option<Vec<u8>> {
+    let large = extract_system_drive_icon(false, letter)?;
+    let small = extract_system_drive_icon(true, letter);
     let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
     for size in [16u32, 32, 48, 256] {
         let src = if size <= 16 {
@@ -1095,17 +1114,26 @@ fn build_drive_icon() -> Option<Vec<u8>> {
     Some(write_ico(&entries))
 }
 
-/// The system drive icon (as Explorer shows it for a fixed disk), extracted
-/// from C:\ so a stale registry entry for our own letter cannot feed back.
+/// The system drive icon (as Explorer shows it for a fixed disk), taken
+/// from the target letter itself: queried before our registry entry is
+/// written, that yields the plain fixed-drive glyph — unlike C:\, whose
+/// icon is the system-drive variant with the Windows logo baked in.
+/// (If a stale entry from a killed mount is still present, we simply
+/// composite onto our own previous result, which looks the same.)
 type BgraImage = (u32, u32, Vec<u8>);
 
-fn extract_system_drive_icon(small: bool) -> Option<BgraImage> {
+fn extract_system_drive_icon(small: bool, letter: char) -> Option<BgraImage> {
+    let target = format!(r"{letter}:\");
+    extract_drive_icon_from(&target, small).or_else(|| extract_drive_icon_from(r"C:\", small))
+}
+
+fn extract_drive_icon_from(path: &str, small: bool) -> Option<BgraImage> {
     use windows_sys::Win32::UI::Shell::{
         SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
 
-    let path = wide_nul(r"C:\");
+    let path = wide_nul(path);
     let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
     let flags = SHGFI_ICON
         | if small {
