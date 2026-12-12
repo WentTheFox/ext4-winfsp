@@ -1,4 +1,5 @@
 /target
+/_site
 /tests/images/generated
 /tests/artifacts
 /.winfsp-sdk
