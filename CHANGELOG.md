@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1](https://github.com/WentTheFox/ext4-winfsp/compare/ext4-winfsp-v0.2.0...ext4-winfsp-v0.2.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **release:** strip the package prefix when deriving the version from the tag ([478f7ef](https://github.com/WentTheFox/ext4-winfsp/commit/478f7efb9c5e791a228cb43585d414544e82fa9d))
+* **site:** shrink screenshot corner radii so the borders stay intact ([350d077](https://github.com/WentTheFox/ext4-winfsp/commit/350d077e8f097aa74b149b0d42ca764c01b6150f))
+
 ## [0.2.0](https://github.com/WentTheFox/ext4-winfsp/compare/ext4-winfsp-v0.1.0...ext4-winfsp-v0.2.0) (2026-12-12)
 
 
