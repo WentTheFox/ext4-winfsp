@@ -7,3 +7,4 @@
 .cargo/config.toml
 dist/
 installer/payload/
+__pycache__/

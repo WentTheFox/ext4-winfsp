@@ -265,6 +265,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ext4win-tray"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

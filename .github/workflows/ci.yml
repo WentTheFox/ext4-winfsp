@@ -31,6 +31,14 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # The tray is a GUI program: build the release binary and smoke-test
+      # its self-test, logon-entry toggle and single-instance start.
+      - name: Test the tray
+        shell: pwsh
+        run: |
+          cargo build --release -p ext4win-tray
+          ./installer/test-tray.ps1
+
   # Builds the installer and runs it for real: install, check, uninstall,
   # check.  The runner is an administrator, as the installer requires.
   installer:

@@ -13,7 +13,18 @@
 //! request:  OPEN <disk> <partition> <ro|rw>
 //! reply:    OK <handle-in-the-client> <length-in-bytes> <uuid>
 //!           ERR <message>
+//!
+//! request:  LIST
+//! reply:    OK
+//!           VOL <disk> <partition> <length-in-bytes> <uuid> <label-as-hex|-> <trusted 0|1>
+//!           ... (one line per ext2/3/4 partition, then the broker hangs up)
+//!           ERR <message>
 //! ```
+//!
+//! `LIST` enumerates every ext partition so the tray can find a remembered
+//! volume by its filesystem UUID without administrator rights or a handle to
+//! the raw disk.  It grants no handle and skips the system disk, exactly as
+//! `OPEN` refuses it.
 //!
 //! What the broker enforces, in order:
 //!
@@ -98,10 +109,70 @@ mod policy {
         }
     }
 
+    /// A parsed request: open one partition, or list every ext partition.
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum BrokerRequest {
+        Open(Request),
+        List,
+    }
+
+    pub fn parse_broker_request(line: &str) -> Result<BrokerRequest, String> {
+        if line.trim() == "LIST" {
+            Ok(BrokerRequest::List)
+        } else {
+            Ok(BrokerRequest::Open(parse_request(line)?))
+        }
+    }
+
+    /// One ext2/3/4 partition found by a `LIST` scan.  `trusted` mirrors the
+    /// read/write allow list, so the tray can say a volume is read-only until
+    /// trusted instead of discovering it from a refused mount.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct DetectedVolume {
+        pub disk: u32,
+        pub partition: u32,
+        pub length: u64,
+        pub uuid: [u8; 16],
+        pub label: String,
+        pub trusted: bool,
+    }
+
+    /// The label as lowercase hex of its UTF-8 bytes (`-` when empty), so a
+    /// `VOL` line stays one whitespace-free token whatever the label holds.
+    pub fn label_hex(label: &str) -> String {
+        if label.is_empty() {
+            "-".to_string()
+        } else {
+            label.bytes().map(|b| format!("{b:02x}")).collect()
+        }
+    }
+
+    /// `VOL <disk> <partition> <length> <uuid> <label-hex> <trusted>`
+    pub fn format_volume_line(v: &DetectedVolume) -> String {
+        format!(
+            "VOL {} {} {} {} {} {}",
+            v.disk,
+            v.partition,
+            v.length,
+            format_uuid(&v.uuid),
+            label_hex(&v.label),
+            if v.trusted { 1 } else { 0 }
+        )
+    }
+
+    /// Whether a `DRIVE_LAYOUT_INFORMATION_EX` entry names a partition a
+    /// client could mean: an MBR (style 0) or GPT (style 1) entry — not a
+    /// RAW gap (style 2) — numbered, with bytes.
+    pub fn is_usable_partition(style: i32, number: u32, length: u64) -> bool {
+        matches!(style, 0 | 1) && number != 0 && length > 0
+    }
+
     /// What an ext2/3/4 superblock tells the broker.
     #[derive(Debug, PartialEq, Eq)]
     pub struct ExtInfo {
         pub uuid: [u8; 16],
+        /// The volume label (`s_volume_name`), lossy UTF-8, NUL-trimmed.
+        pub label: String,
     }
 
     /// Recognise an ext superblock in the first 2 KiB of a partition.
@@ -123,7 +194,13 @@ mod policy {
         }
         let mut uuid = [0u8; 16];
         uuid.copy_from_slice(&sb[0x68..0x78]);
-        Some(ExtInfo { uuid })
+        let raw_label = &sb[0x78..0x88];
+        let end = raw_label
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw_label.len());
+        let label = String::from_utf8_lossy(&raw_label[..end]).into_owned();
+        Some(ExtInfo { uuid, label })
     }
 
     pub fn format_uuid(u: &[u8; 16]) -> String {
@@ -260,7 +337,10 @@ mod policy {
 
         #[test]
         fn decisions() {
-            let ext = ExtInfo { uuid: [1; 16] };
+            let ext = ExtInfo {
+                uuid: [1; 16],
+                label: String::new(),
+            };
             let ro = Request {
                 disk: 1,
                 partition: 1,
@@ -285,6 +365,55 @@ mod policy {
             assert!(decide(&rw, Some(&ext), &[[2; 16], [1; 16]]).is_ok());
             let msg = decide(&rw, Some(&ext), &[]).unwrap_err();
             assert!(msg.contains("01010101-0101-0101-0101-010101010101"));
+        }
+
+        #[test]
+        fn list_requests_and_volume_lines() {
+            assert_eq!(parse_broker_request("LIST\n").unwrap(), BrokerRequest::List);
+            assert_eq!(
+                parse_broker_request("OPEN 1 2 ro").unwrap(),
+                BrokerRequest::Open(Request {
+                    disk: 1,
+                    partition: 2,
+                    write: false
+                })
+            );
+            assert!(parse_broker_request("LIST now").is_err());
+            assert!(parse_broker_request("list").is_err());
+
+            let v = DetectedVolume {
+                disk: 3,
+                partition: 1,
+                length: 67_108_864_000,
+                uuid: [0xab; 16],
+                label: "my stick".into(),
+                trusted: true,
+            };
+            assert_eq!(
+                format_volume_line(&v),
+                "VOL 3 1 67108864000 abababab-abab-abab-abab-abababababab 6d7920737469636b 1"
+            );
+            assert_eq!(label_hex(""), "-");
+
+            // Layout entries: MBR (0) and GPT (1) count; RAW gaps (2) and
+            // unnumbered or empty entries do not.
+            assert!(is_usable_partition(1, 1, 100));
+            assert!(is_usable_partition(0, 2, 100));
+            assert!(!is_usable_partition(2, 1, 100));
+            assert!(!is_usable_partition(1, 0, 100));
+            assert!(!is_usable_partition(1, 1, 0));
+        }
+
+        #[test]
+        fn probe_reads_the_label() {
+            let mut h = head_with(0xEF53, 2, [7u8; 16]);
+            h[1024 + 0x78..1024 + 0x78 + 4].copy_from_slice(b"data");
+            let info = probe_ext(&h).unwrap();
+            assert_eq!(info.label, "data");
+            assert_eq!(
+                probe_ext(&head_with(0xEF53, 2, [7u8; 16])).unwrap().label,
+                ""
+            );
         }
     }
 }
@@ -924,27 +1053,159 @@ mod win {
             return Err("no request received".into());
         }
         let line = String::from_utf8_lossy(&buf[..n as usize]).into_owned();
-        let req = policy::parse_request(&line)?;
+        let request = policy::parse_broker_request(&line)?;
 
         let (client, target) = identify(pipe)?;
         let who = format!(
             "user {} (session {}, pid {})",
             client.sid_text, client.session, client.pid
         );
-        let what = format!(
-            "disk {} partition {} {}",
-            req.disk,
-            req.partition,
-            if req.write { "read/write" } else { "read-only" }
-        );
-        let result = grant(&req, target);
+        let result = match &request {
+            policy::BrokerRequest::Open(req) => {
+                let what = format!(
+                    "disk {} partition {} {}",
+                    req.disk,
+                    req.partition,
+                    if req.write { "read/write" } else { "read-only" }
+                );
+                let result = grant(req, target);
+                match &result {
+                    Ok(reply) => log(Level::Info, &format!("granted {what} to {who}: {reply}")),
+                    Err(e) => log(Level::Warning, &format!("refused {what} for {who}: {e}")),
+                }
+                result
+            }
+            policy::BrokerRequest::List => {
+                let volumes = enumerate_ext_volumes();
+                let mut reply = String::from("OK");
+                for v in &volumes {
+                    reply.push('\n');
+                    reply.push_str(&policy::format_volume_line(v));
+                }
+                log(
+                    Level::Info,
+                    &format!("listed {} ext volume(s) for {who}", volumes.len()),
+                );
+                Ok(reply)
+            }
+        };
         // SAFETY: ours.
         unsafe { CloseHandle(target) };
-        match &result {
-            Ok(reply) => log(Level::Info, &format!("granted {what} to {who}: {reply}")),
-            Err(e) => log(Level::Warning, &format!("refused {what} for {who}: {e}")),
-        }
         result
+    }
+
+    /// Every ext partition on every disk except the system disk.  A disk that
+    /// cannot be opened or laid out (no media, no permission) is skipped, as
+    /// is a partition that does not probe as ext; `LIST` is a scan, not a
+    /// series of refusals, so nothing here is logged per partition.
+    fn enumerate_ext_volumes() -> Vec<policy::DetectedVolume> {
+        use super::policy::DetectedVolume;
+
+        let allowed = read_allow_list();
+        let system = system_disk();
+        let mut found = Vec::new();
+        for disk in 0..16u32 {
+            if Some(disk) == system {
+                continue;
+            }
+            let Some(layout) = drive_layout(disk) else {
+                continue;
+            };
+            for (partition, _length) in layout {
+                let device = format!(r"\\?\GLOBALROOT\Device\Harddisk{disk}\Partition{partition}");
+                let Ok(mut file) = OpenOptions::new()
+                    .read(true)
+                    .share_mode(3) // FILE_SHARE_READ | FILE_SHARE_WRITE
+                    .open(&device)
+                else {
+                    continue;
+                };
+                let mut head = vec![0u8; 4096];
+                if file
+                    .seek(SeekFrom::Start(0))
+                    .and_then(|_| file.read_exact(&mut head))
+                    .is_err()
+                {
+                    continue;
+                }
+                let Some(ext) = policy::probe_ext(&head) else {
+                    continue;
+                };
+                let length = partition_length(&file).unwrap_or(0);
+                found.push(DetectedVolume {
+                    disk,
+                    partition,
+                    length,
+                    uuid: ext.uuid,
+                    label: ext.label,
+                    trusted: allowed.contains(&ext.uuid),
+                });
+            }
+        }
+        found
+    }
+
+    /// The partitions of one disk as `(partition number, length in bytes)`,
+    /// from `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`.  Partition numbers are the ones
+    /// `OPEN` and `\\?\GLOBALROOT\Device\Harddisk<d>\Partition<p>` mean.
+    fn drive_layout(disk: u32) -> Option<Vec<(u32, u64)>> {
+        use windows_sys::Win32::System::Ioctl::{
+            DRIVE_LAYOUT_INFORMATION_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, PARTITION_INFORMATION_EX,
+        };
+
+        let device = format!(r"\\.\PhysicalDrive{disk}");
+        let file = OpenOptions::new().read(true).open(&device).ok()?;
+        // 64 KiB holds ~450 entries; grow if the disk says otherwise.
+        for words in [8192usize, 32768, 131072] {
+            // u64 backing keeps the layout struct aligned.
+            let mut buf = vec![0u64; words];
+            let ptr = buf.as_mut_ptr().cast::<u8>();
+            let mut returned = 0u32;
+            // SAFETY: valid handle, in/out buffers sized by `buf`.
+            let ok = unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle() as HANDLE,
+                    IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+                    null(),
+                    0,
+                    ptr.cast::<c_void>(),
+                    (words * 8) as u32,
+                    &mut returned,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(122) {
+                    continue; // ERROR_INSUFFICIENT_BUFFER: try the larger buffer
+                }
+                return None;
+            }
+            // SAFETY: the ioctl filled `returned` bytes of a zeroed buffer
+            // whose alignment is that of u64.
+            let header = unsafe { &*(ptr as *const DRIVE_LAYOUT_INFORMATION_EX) };
+            let count = (header.PartitionCount as usize).min(4096);
+            let entry_offset = core::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+            // SAFETY: entries follow the header contiguously, `count` of them
+            // within the `returned` bytes the kernel wrote.
+            let entries = unsafe {
+                std::slice::from_raw_parts(
+                    ptr.add(entry_offset) as *const PARTITION_INFORMATION_EX,
+                    count,
+                )
+            };
+            let mut parts = Vec::new();
+            for e in entries {
+                if policy::is_usable_partition(
+                    e.PartitionStyle,
+                    e.PartitionNumber,
+                    e.PartitionLength.max(0) as u64,
+                ) {
+                    parts.push((e.PartitionNumber, e.PartitionLength.max(0) as u64));
+                }
+            }
+            return Some(parts);
+        }
+        None
     }
 
     /// Open the partition, check the policy, and duplicate the handle.

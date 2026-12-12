@@ -51,7 +51,18 @@ function Run($exe, $argList) {
     if (-not $p.WaitForExit(60000)) { $p.Kill(); return @{ code = -1; text = 'timed out' } }
     @{ code = $p.ExitCode; text = ($out.Result + $err.Result) }
 }
-# Speak the broker protocol directly, returning the reply line.
+# Speak the broker protocol directly, returning the whole reply (LIST is
+# multi-line; the broker hangs up after it, so ReadToEnd terminates).
+function AskAll($line) {
+    $pipe = New-Object IO.Pipes.NamedPipeClientStream '.', 'ext4win-broker', 'InOut'
+    $pipe.Connect(5000)
+    $bytes = [Text.Encoding]::ASCII.GetBytes("$line`n")
+    $pipe.Write($bytes, 0, $bytes.Length); $pipe.Flush()
+    $sr = New-Object IO.StreamReader $pipe
+    $reply = $sr.ReadToEnd()
+    $pipe.Dispose()
+    $reply
+}
 function Ask($line) {
     $pipe = New-Object IO.Pipes.NamedPipeClientStream '.', 'ext4win-broker', 'InOut'
     $pipe.Connect(5000)
@@ -131,6 +142,17 @@ public static class RawDev {
     $r = Ask "OPEN $n $p1 rw"
     Assert ($r -match '^ERR .*not enabled.*trust') "read/write is refused before the volume is trusted ($r)"
 
+    Write-Host '--- LIST (what the tray scans)'
+    $r = Ask "OPEN $n $p1 ro"
+    Assert ($r -match '^OK ') "read-only grant used to learn the UUID ($r)"
+    $null = $r -match '^OK (\d+) (\d+) ([0-9a-f-]{36})$'
+    $uuid = $Matches[3]
+    $r = AskAll 'LIST'
+    Assert ($r -match '(?m)^OK\r?$') 'LIST starts with OK'
+    Assert ($r -match "(?m)^VOL $n $p1 \d+ $uuid [0-9a-f-]+ 0\r?$") "LIST includes the ext partition, untrusted ($r)"
+    Assert ($r -notmatch "(?m)^VOL $n $p2 ") 'LIST excludes the RAW partition'
+    Assert ($r -notmatch "(?m)^VOL $sysDisk ") 'LIST excludes the system disk'
+
     Write-Host '--- read-only grant, and what the handle can do'
     $r = Ask "OPEN $n $p1 ro"
     Assert ($r -match '^OK (\d+) (\d+) ([0-9a-f-]{36})$') "read-only is granted ($r)"
@@ -174,6 +196,8 @@ public static class RawDev {
     Assert (-not ($acl | Where-Object { $_ -match 'Users|Everyone|Authenticated' })) "only administrators can change the trust list ($($acl -join ', '))"
     $r = Ask "OPEN $n $p1 rw"
     Assert ($r -match '^OK ') "read/write is granted once trusted ($r)"
+    $r = AskAll 'LIST'
+    Assert ($r -match "(?m)^VOL $n $p1 \d+ $uuid [0-9a-f-]+ 1\r?$") "LIST marks the volume trusted ($r)"
 
     Write-Host '--- a read/write mount: write a file, unmount, read it back'
     $mp = Start-Process $ext4win -ArgumentList 'mount', '--disk', $n, '--partition', $p1, '--broker', 'T:', '-vv' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $work 'rw-mount.err')

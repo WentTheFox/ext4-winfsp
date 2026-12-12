@@ -36,9 +36,17 @@ CloseApplications=no
 [Files]
 Source: "..\target\release\ext4win.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\ext4win-broker.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\ext4win-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\crates\ext4win-tray\ext4win.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\NOTICE"; DestDir: "{app}"; DestName: "NOTICE.txt"; Flags: ignoreversion
 Source: "{#WinFspMsi}"; DestDir: "{tmp}"; DestName: "winfsp.msi"; Flags: deleteafterinstall; Check: NeedsWinFsp
+
+[Icons]
+; The tray is a per-user app: start it from here once, then tick its own
+; "Start tray at logon" menu item.  The installer must not launch it (it runs
+; elevated, and a mount must belong to the interactive user's session).
+Name: "{group}\ext4win tray"; Filename: "{app}\ext4win-tray.exe"; IconFilename: "{app}\ext4win.ico"; Comment: "Mount ext4 volumes from the system tray and restore them at logon"
 
 [Registry]
 ; Put ext4win on the machine PATH so "ext4win mount ..." works from any terminal.
@@ -102,6 +110,16 @@ begin
   Sc('delete {#ServiceName}');
 end;
 
+procedure KillTray();
+var
+  code: Integer;
+begin
+  // The tray holds its own exe open, like the broker service does.  Killing
+  // it leaves any mounts it started running (they are separate processes);
+  // the next tray start rediscovers them.
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM ext4win-tray.exe /F', '', SW_HIDE, ewWaitUntilTerminated, code);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   code: Integer;
@@ -110,6 +128,7 @@ begin
   begin
     // Upgrades: the old broker holds its exe open.
     StopAndRemoveService();
+    KillTray();
   end;
   if CurStep = ssPostInstall then
   begin
@@ -191,10 +210,15 @@ begin
   begin
     RemoveWinFsp := WantRemoveWinFsp();
     StopAndRemoveService();
+    KillTray();
   end;
   if CurUninstallStep = usPostUninstall then
   begin
     RemoveFromPath(ExpandConstant('{app}'));
+    // Best effort: drop the tray's logon entry for the user running the
+    // uninstaller (other users' entries, if any, are theirs to toggle off
+    // from the tray before uninstalling, or they point at a missing exe).
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ext4win-tray');
     // ext4win is gone first, so WinFsp has no client of ours left to break.
     if RemoveWinFsp then
     begin

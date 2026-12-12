@@ -28,7 +28,7 @@ if (-not (Test-Path $msi)) {
 $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLower()
 if ($hash -ne $pin.sha256) { throw "WinFsp MSI hash mismatch: got $hash, expected $($pin.sha256)" }
 
-foreach ($f in 'ext4win.exe', 'ext4win-broker.exe') {
+foreach ($f in 'ext4win.exe', 'ext4win-broker.exe', 'ext4win-tray.exe') {
     if (-not (Test-Path "$root\target\release\$f")) { throw "missing target\release\$f (run cargo build --release)" }
 }
 

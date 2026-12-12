@@ -1,0 +1,329 @@
+//! Remembered mounts: what the tray brings back at the next logon.
+//!
+//! Stored as a small human-editable INI file in
+//! `%LOCALAPPDATA%\ext4win\mounts.ini` (the same no-dependencies style as the
+//! broker's `rw-allowed.txt`).  A disk mount is keyed by the filesystem UUID,
+//! never by disk number alone — disk numbers change when hardware does — but
+//! the last disk/partition seen is kept as a hint for display.  An image
+//! mount is keyed by its path.
+
+use std::path::PathBuf;
+
+/// Where a remembered mount's bytes come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// A partition of a physical disk, last seen as this disk/partition.
+    /// The UUID in the profile is the identity; these numbers are a hint
+    /// that may be stale after hardware changes.
+    Disk { disk: u32, partition: u32 },
+    /// An image file on disk.
+    Image { path: PathBuf },
+}
+
+/// One remembered mount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    /// Filesystem UUID (canonical lowercase), or empty for an image whose
+    /// UUID was never read.
+    pub uuid: String,
+    /// Volume label at the time it was remembered (display only).
+    pub label: String,
+    /// Preferred drive letter.
+    pub letter: char,
+    pub read_only: bool,
+    /// Mount automatically when the tray starts at logon.
+    pub autostart: bool,
+    pub source: Source,
+}
+
+impl Profile {
+    /// Stable key for matching a profile to a running mount or a detection.
+    pub fn key(&self) -> String {
+        match &self.source {
+            Source::Disk { .. } => format!("disk:{}", self.uuid),
+            Source::Image { path } => format!("image:{}", path.display()),
+        }
+    }
+
+    /// Short human name for menus and balloons.
+    pub fn display_name(&self) -> String {
+        if !self.label.is_empty() {
+            self.label.clone()
+        } else if let Source::Image { path } = &self.source {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string())
+        } else if self.uuid.len() >= 8 {
+            format!("volume {}", &self.uuid[..8])
+        } else {
+            "ext4 volume".to_string()
+        }
+    }
+}
+
+/// `%LOCALAPPDATA%\ext4win\mounts.ini`, if `LOCALAPPDATA` is set.
+pub fn config_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|d| d.join("ext4win").join("mounts.ini"))
+}
+
+pub fn load() -> Vec<Profile> {
+    let Some(path) = config_path() else {
+        return Vec::new();
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Write the profiles atomically (temp file + rename), creating the
+/// directory.  Hand edits between runs survive as long as they parse.
+pub fn save(profiles: &[Profile]) -> Result<(), String> {
+    let path = config_path().ok_or("LOCALAPPDATA is not set")?;
+    let dir = path.parent().ok_or("config path has no directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let tmp = path.with_extension("ini.tmp");
+    std::fs::write(&tmp, serialize(profiles))
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Builder {
+    uuid: String,
+    label: String,
+    letter: Option<char>,
+    read_only: bool,
+    autostart: bool,
+    disk: Option<u32>,
+    partition: Option<u32>,
+    image: Option<PathBuf>,
+}
+
+impl Builder {
+    fn build(self) -> Option<Profile> {
+        let letter = self.letter?;
+        let source = match (self.disk, self.partition, &self.image) {
+            (Some(disk), Some(partition), _) => Source::Disk { disk, partition },
+            (_, _, Some(path)) => Source::Image { path: path.clone() },
+            _ => return None,
+        };
+        // A disk profile without a UUID can never be found again reliably.
+        if matches!(source, Source::Disk { .. }) && self.uuid.is_empty() {
+            return None;
+        }
+        Some(Profile {
+            uuid: self.uuid,
+            label: self.label,
+            letter,
+            read_only: self.read_only,
+            autostart: self.autostart,
+            source,
+        })
+    }
+}
+
+fn parse_bool(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "yes" | "1" | "on"
+    )
+}
+
+/// Parse the INI text.  Unknown keys, comments and malformed stanzas are
+/// skipped rather than failing the whole file: it is hand-editable, and a
+/// typo should not lose every remembered mount.
+pub fn parse(text: &str) -> Vec<Profile> {
+    let mut out = Vec::new();
+    let mut cur = Builder::default();
+    let mut in_mount = false;
+    let flush = |cur: &mut Builder, in_mount: &mut bool, out: &mut Vec<Profile>| {
+        if *in_mount {
+            if let Some(p) = std::mem::take(cur).build() {
+                out.push(p);
+            } else {
+                *cur = Builder::default();
+            }
+        }
+        *in_mount = false;
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            flush(&mut cur, &mut in_mount, &mut out);
+            in_mount = line.eq_ignore_ascii_case("[mount]");
+            continue;
+        }
+        if !in_mount {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        match key.to_ascii_lowercase().as_str() {
+            "uuid" => cur.uuid = value.to_ascii_lowercase(),
+            "label" => cur.label = value.to_string(),
+            "letter" => {
+                cur.letter = value
+                    .chars()
+                    .find(|c| c.is_ascii_alphabetic())
+                    .map(|c| c.to_ascii_uppercase())
+            }
+            "read_only" => cur.read_only = parse_bool(value),
+            "autostart" => cur.autostart = parse_bool(value),
+            "disk" => cur.disk = value.parse().ok(),
+            "partition" => cur.partition = value.parse().ok(),
+            "image" if !value.is_empty() => {
+                cur.image = Some(PathBuf::from(value));
+            }
+            _ => {}
+        }
+    }
+    flush(&mut cur, &mut in_mount, &mut out);
+    out
+}
+
+pub fn serialize(profiles: &[Profile]) -> String {
+    let mut out = String::from(
+        "# Remembered ext4win mounts.  The tray rewrites this file; hand edits\n\
+         # are picked up at the next tray start.  Disk mounts are found again\n\
+         # by filesystem UUID, so the disk/partition numbers may go stale.\n",
+    );
+    for p in profiles {
+        out.push_str("\n[mount]\n");
+        if !p.uuid.is_empty() {
+            out.push_str(&format!("uuid={}\n", p.uuid));
+        }
+        if !p.label.is_empty() {
+            out.push_str(&format!("label={}\n", p.label));
+        }
+        out.push_str(&format!("letter={}:\n", p.letter));
+        out.push_str(&format!(
+            "read_only={}\n",
+            if p.read_only { "true" } else { "false" }
+        ));
+        out.push_str(&format!(
+            "autostart={}\n",
+            if p.autostart { "true" } else { "false" }
+        ));
+        match &p.source {
+            Source::Disk { disk, partition } => {
+                out.push_str(&format!("disk={disk}\npartition={partition}\n"));
+            }
+            Source::Image { path } => {
+                out.push_str(&format!("image={}\n", path.display()));
+            }
+        }
+    }
+    out
+}
+
+/// The directory holding the config and the tray log.
+pub fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|d| d.join("ext4win"))
+}
+
+pub fn log_path() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("tray.log"))
+}
+
+/// Append a line to the tray log (best effort; the tray has no console).
+pub fn log_line(message: &str) {
+    let Some(path) = log_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "[{stamp}] {message}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk_profile() -> Profile {
+        Profile {
+            uuid: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            label: "my stick".into(),
+            letter: 'G',
+            read_only: false,
+            autostart: true,
+            source: Source::Disk {
+                disk: 3,
+                partition: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let image = Profile {
+            uuid: String::new(),
+            label: String::new(),
+            letter: 'H',
+            read_only: true,
+            autostart: false,
+            source: Source::Image {
+                path: PathBuf::from(r"C:\images\disk=1.img"),
+            },
+        };
+        let profiles = vec![disk_profile(), image];
+        assert_eq!(parse(&serialize(&profiles)), profiles);
+    }
+
+    #[test]
+    fn malformed_stanzas_are_skipped_not_fatal() {
+        let text = "\
+# comment\n\
+[mount]\n\
+uuid=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\n\
+letter=g:\n\
+disk=2\n\
+partition=3\n\
+unknown_key=whatever\n\
+garbage line\n\
+\n\
+[mount]\n\
+letter=Q:\n\
+image=C:\\img\\x.img\n\
+\n\
+[mount]\n\
+disk=1\n\
+\n\
+[other]\n\
+uuid=ignored\n\
+";
+        let profiles = parse(text);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].uuid, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        assert_eq!(profiles[0].letter, 'G');
+        assert!(!profiles[0].autostart);
+        assert_eq!(profiles[1].letter, 'Q');
+        assert!(matches!(profiles[1].source, Source::Image { .. }));
+    }
+
+    #[test]
+    fn a_disk_profile_needs_a_uuid() {
+        let text = "[mount]\nletter=G:\ndisk=1\npartition=1\n";
+        assert!(parse(text).is_empty());
+    }
+}

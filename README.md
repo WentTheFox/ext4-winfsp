@@ -28,7 +28,7 @@ ext4win unmount                       # stop the running mount (Ctrl+C works too
 | 2 | create/write/truncate/rename/delete/mkdir/symlink, dirty-volume model | done |
 | 3 | jbd2 transactional writes and replay, batching, read-ahead | done |
 | 4 | permissions, xattrs as streams, hard links, installer + broker | done |
-| 5 | >1 dispatcher thread, broker agent and tray UI | not started |
+| 5 | tray UI and automatic mount at logon | done |
 
 The `ext4fs` crate and its write path are covered by tests that run `e2fsck -fn`
 after every scripted operation, on ext2, ext3, ext4, 1 KiB-block, no-64bit,
@@ -130,7 +130,9 @@ ext4win-broker trusted           # list them
 ```
 
 The UUID is shown by `ext4win info --disk N --partition P --broker`, and in the
-broker's refusal message.  Every grant and refusal is written to the Windows
+broker's refusal message.  A `LIST` request enumerates every ext partition
+(disk, partition, size, UUID, label, trusted) for the tray app; it grants no
+handle and skips the system disk.  Every grant and refusal is written to the Windows
 Application event log (source `ext4win-broker`).
 `installer/test-broker.ps1` tests all of this against a virtual disk.
 
@@ -174,9 +176,44 @@ $vol = (Get-Partition -DiskNumber 3 -PartitionNumber 1).AccessPaths[0]
 ext4win mount $vol G:
 ```
 
-For a logon mount, put a hidden launcher in `shell:startup` that resolves the
-volume by disk serial and runs the command above; `ext4win unmount` (no
-arguments) stops it again.
+For a mount that comes back at every logon, use the tray app instead (next
+section): it remembers the volume by UUID and restores it, free letter and
+all, without a hand-written launcher.
+
+## Tray app and mounting at logon
+
+`ext4win-tray` (installed next to `ext4win.exe`, with a Start-menu entry)
+puts an icon in the notification area. Click it to mount and unmount from a
+menu — no terminal, and no administrator rights for disk partitions, because
+the mounts it starts go through the broker like the CLI does:
+
+* **Mount a disk partition** lists every ext2/3/4 partition the broker can
+  see (label, disk, size, and whether read/write is trusted for it);
+  pick a free drive letter, or use the *Mount read-only* submenu.
+* **Mount an image…** picks an image file, then a letter from the same kind
+  of menu (with read-only and "remember at logon" choices).
+* Volumes mounted from the tray are **remembered by filesystem UUID** in
+  `%LOCALAPPDATA%\ext4win\mounts.ini` (image mounts by path), with their
+  letter and read-only choice. Disk numbers are kept only as a hint, so a
+  stick that lands on a different disk number still mounts.
+
+Tick **Start tray at logon** in the menu (an `HKCU\…\Run` entry for the
+current user; the installer never sets it, because it runs elevated and a
+mount must belong to the interactive session). From then on, each logon the
+tray scans for its remembered volumes and mounts the ones present. A volume
+whose disk is not plugged in yet shows as "waiting for …" in the tray
+tooltip and mounts when the disk arrives; an untrusted-for-write volume
+mounts read-only with a balloon tip naming the
+`ext4win-broker trust <uuid>` command to enable writing. Per-volume
+**Start automatically at logon** (menu: *Remembered volumes*) and
+**Forget this volume** control the list; forgetting does not unmount.
+
+The tray watches the mounts it started (it is told when each one mounts,
+fails, or exits) and reports failures with their reason. Mounts started
+from the CLI are listed by pid and can be unmounted from the menu, but
+their letter and source are not tracked. **Exit** leaves mounts running —
+unmount them from the menu first for a clean stop. Mount output and tray
+errors go to `%LOCALAPPDATA%\ext4win\tray.log`.
 
 ## Journaling and crash safety
 
@@ -320,6 +357,9 @@ of this, and awkward names, on a mounted image in CI.
 * **Raw disks need the broker, or elevation.** The privileged broker (see above)
   lets a normal user mount a partition; without it the mount process has to be
   elevated. The driver parses MBR/GPT itself and needs the partition number.
+* **The tray tracks only its own mounts in detail.** Mounts started from the
+  CLI appear by pid (unmountable, but without letter or source), and exiting
+  the tray deliberately leaves its mounts running.
 * All operations go through one serialized dispatcher thread, because libext2fs
   is not thread-safe.
 * POSIX ACLs (`system.posix_acl_access`) are carried along as attributes but not

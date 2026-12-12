@@ -48,6 +48,11 @@ if ($code -ne 0) { Get-Content $log -Tail 40; throw "installer exit code $code" 
 
 Assert (Test-Path "$dir\ext4win.exe") 'ext4win.exe installed'
 Assert (Test-Path "$dir\ext4win-broker.exe") 'ext4win-broker.exe installed'
+Assert (Test-Path "$dir\ext4win-tray.exe") 'ext4win-tray.exe installed'
+Assert (Test-Path "$dir\ext4win.ico") 'tray icon installed'
+# The tray is a GUI program: Start-Process -Wait is what actually waits.
+$traySelf = Start-Process "$dir\ext4win-tray.exe" -ArgumentList '--selftest' -Wait -PassThru
+Assert ($traySelf.ExitCode -eq 0) 'installed tray passes its self-test'
 Assert (Test-Path "$dir\LICENSE") 'LICENSE installed'
 Assert (Test-Path "$dir\NOTICE.txt") 'NOTICE installed'
 Assert (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\WinFsp') 'WinFsp present'
@@ -76,6 +81,7 @@ Assert ($code -eq 0) 'uninstaller exit code 0'
 Wait-UninstallDone 120
 
 Assert (-not (Test-Path "$dir\ext4win.exe")) 'ext4win.exe removed'
+Assert (-not (Test-Path "$dir\ext4win-tray.exe")) 'ext4win-tray.exe removed'
 Assert ($null -eq (Get-Service ext4win-broker -ErrorAction SilentlyContinue)) 'broker service removed'
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 Assert (-not ($machinePath -split ';' -contains $dir)) 'install dir removed from PATH'
