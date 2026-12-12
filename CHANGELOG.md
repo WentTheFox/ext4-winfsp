@@ -1,0 +1,23 @@
+# Changelog
+
+## [0.2.0](https://github.com/WentTheFox/ext4-winfsp/compare/ext4-winfsp-v0.1.0...ext4-winfsp-v0.2.0) (2026-12-12)
+
+
+### Features
+
+* **site:** add GitHub Pages site built from the README ([0338f64](https://github.com/WentTheFox/ext4-winfsp/commit/0338f6401b0c5051505e816468cf74f49b0323e1))
+* **site:** add light/dark mode to the Pages site ([8249e71](https://github.com/WentTheFox/ext4-winfsp/commit/8249e71fafbbedb45877d9a2d71444611d9c3b47))
+* **site:** put the icon in the page title ([362f769](https://github.com/WentTheFox/ext4-winfsp/commit/362f7698472c0af731ec5e7ab1f460889ae10d70))
+* **site:** use the green drive badge as the site icon ([8a81472](https://github.com/WentTheFox/ext4-winfsp/commit/8a814726da900800d314520cab9be6b45eb90425))
+
+
+### Bug Fixes
+
+* **broker:** update the old broker name when migrating the trust list ([f8cce14](https://github.com/WentTheFox/ext4-winfsp/commit/f8cce14db456cf2d5814b09885d009331047a383))
+* **installer:** delete pre-rename binaries on in-place upgrades ([9c96401](https://github.com/WentTheFox/ext4-winfsp/commit/9c964014e968b1993b366285ed064b260a296469))
+* **installer:** drop end anchor on trusted LIST assertion ([a207767](https://github.com/WentTheFox/ext4-winfsp/commit/a207767d287538b00a4f508a908a2045f3e59aad))
+* **release:** use simple release type with TOML extra-files ([e9db71f](https://github.com/WentTheFox/ext4-winfsp/commit/e9db71fec622aa8beeb889b36a51b77f85311b81))
+* **site:** drop the duplicated title from the page header ([a1327fb](https://github.com/WentTheFox/ext4-winfsp/commit/a1327fba2855e8fca3400b351ae09ec3e470fe80))
+* **site:** install pandoc in the Pages build ([832e041](https://github.com/WentTheFox/ext4-winfsp/commit/832e04164b55643119145a7717aeb73905d96579))
+* **site:** keep the template title, strip the README heading instead ([7d5c4fd](https://github.com/WentTheFox/ext4-winfsp/commit/7d5c4fdc3986b5c8f0e03b8d77f581399094c690))
+* **site:** use the ext4-winfsp.went.tf custom domain ([76f386f](https://github.com/WentTheFox/ext4-winfsp/commit/76f386ffe676e8d59f668284cf92cf0f4265ea0b))
