@@ -764,10 +764,13 @@ mod win {
         unsafe { CreateDirectoryW(d.as_ptr(), null()) };
         lock_down(&dir)?;
         let list = allow_list_path();
-        // Pre-rename trust list: carry the trusted UUIDs over.
+        // Pre-rename trust list: carry the trusted UUIDs over, updating
+        // the old broker name in its header comment.
         let legacy = legacy_config_dir().join("rw-allowed.txt");
         if !list.exists() && legacy.exists() {
-            let _ = std::fs::copy(&legacy, &list);
+            if let Ok(text) = std::fs::read_to_string(&legacy) {
+                let _ = std::fs::write(&list, text.replace("ext4win-broker", "ext4-winfsp-broker"));
+            }
         }
         if !list.exists() {
             std::fs::write(
