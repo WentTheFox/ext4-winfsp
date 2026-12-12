@@ -321,8 +321,11 @@ ext4win mount --disk 2 --partition 2 H: --uid 1000 --uid-map 0=Administrators --
 
 `--uid` and `--gid` stand for the account that runs the mount (new files get
 that owner), and `--uid-map ID=ACCOUNT` (a name or a SID, repeatable) adds
-others. Ids left out get SIDs no account has, so only the "other" bits reach
-them; root-owned files are therefore read-only to you unless you map 0.
+others. Left unset, the mount auto-detects the volume's primary user from
+`/etc/passwd` and maps that id (plus 0, so root-owned files stay accessible)
+to the mounting account — otherwise the primary user's home directory would
+be owned by a synthetic SID and inaccessible even elevated. Ids left out get
+SIDs no account has, so only the "other" bits reach them.
 `--no-permissions` goes back to showing every file as open to every user.
 When the owner and group are one account (a private group, uid 1000 gid 1000)
 their entries merge in a Windows ACL, so changing the owner's permissions

@@ -55,13 +55,16 @@ enum Command {
         #[arg(long)]
         hide_dotfiles: bool,
 
-        /// ext4 uid to report as the current Windows user.
-        #[arg(long, default_value_t = 0)]
-        uid: u32,
+        /// ext4 uid to report as the current Windows user.  Unset: the
+        /// volume's primary user (from /etc/passwd) is auto-detected, and
+        /// uid 0 is mapped as well so root-owned files stay accessible.
+        #[arg(long)]
+        uid: Option<u32>,
 
-        /// ext4 gid to report as the current Windows group.
-        #[arg(long, default_value_t = 0)]
-        gid: u32,
+        /// ext4 gid to report as the current Windows group.  Unset:
+        /// auto-detected like `--uid`.
+        #[arg(long)]
+        gid: Option<u32>,
 
         /// Which Windows account an ext4 uid or gid stands for, as
         /// `ID=ACCOUNT` (an account name or a SID such as `S-1-5-21-...`).
@@ -528,8 +531,8 @@ fn cmd_mount(
     mountpoint: &str,
     read_only: bool,
     hide_dotfiles: bool,
-    uid: u32,
-    gid: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
     uid_map: &[acl::IdMapping],
     permissions: bool,
 ) -> Result<()> {
@@ -574,7 +577,7 @@ fn cmd_mount(
     let read_only = fs.is_read_only();
     let journaling = fs.journaling();
     let sb = fs.superblock().clone();
-    let mut driver = Driver::new(fs, hide_dotfiles, uid, gid);
+    let mut driver = Driver::new(fs, hide_dotfiles, uid.unwrap_or(0), gid.unwrap_or(0));
     // Explorer shows "Local Disk" for an empty volume label.  When the
     // filesystem has no ext label, present the partition name instead
     // (the GPT name the broker/tray found); the filesystem is untouched.
@@ -585,12 +588,39 @@ fn cmd_mount(
     driver.load_fstab();
     if permissions {
         // The ids this mount presents as "you" stand for the account running
-        // it; explicit mappings win over that.
+        // it; explicit mappings win over that.  Unset ids fall back to the
+        // volume's primary user (from /etc/passwd) — without that mapping
+        // their home directory would be owned by a synthetic SID and be
+        // inaccessible even elevated — plus id 0, as before, so root-owned
+        // files stay accessible too.
         let me = acl::current_user_sid()?;
+        let detected = driver.primary_user_ids();
+        let resolved_uid = uid.or(detected.map(|(u, _)| u)).unwrap_or(0);
+        let resolved_gid = gid.or(detected.map(|(_, g)| g)).unwrap_or(0);
+        driver.set_creator_ids(resolved_uid, resolved_gid);
         let mut accounts: std::collections::BTreeMap<u32, String> =
             std::collections::BTreeMap::new();
-        accounts.insert(uid, me.clone());
-        accounts.insert(gid, me);
+        let map_me = |accounts: &mut std::collections::BTreeMap<u32, String>, id: u32| {
+            accounts.entry(id).or_insert_with(|| me.clone());
+        };
+        match uid {
+            Some(u) => map_me(&mut accounts, u),
+            None => {
+                if let Some((du, _)) = detected {
+                    map_me(&mut accounts, du);
+                }
+                map_me(&mut accounts, 0);
+            }
+        }
+        match gid {
+            Some(g) => map_me(&mut accounts, g),
+            None => {
+                if let Some((_, dg)) = detected {
+                    map_me(&mut accounts, dg);
+                }
+                map_me(&mut accounts, 0);
+            }
+        }
         for entry in uid_map {
             accounts.insert(entry.id, entry.account.clone());
         }

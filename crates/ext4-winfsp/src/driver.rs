@@ -275,6 +275,46 @@ impl Driver {
         self.links.set_entries(entries);
     }
 
+    /// The first ordinary user's `(uid, gid)` from `/etc/passwd` (uid >=
+    /// 1000 with a home under `/home/`), used to map that Linux account to
+    /// the Windows user mounting the volume.  Without a mapping their home
+    /// directory is owned by a synthetic SID nobody holds, so neither they
+    /// nor an elevated process can open it.  Missing/unreadable is None.
+    pub fn primary_user_ids(&self) -> Option<(u32, u32)> {
+        let text = {
+            let mut fs = FsGuard::new(self.lock_fs());
+            let comps = vec![b"etc".to_vec(), b"passwd".to_vec()];
+            let ino = self.resolve_components(&mut fs, &comps).ok()?;
+            let inode = fs.read_inode(ino).ok()?;
+            let len = inode.size().min(256 << 10) as usize;
+            let mut file = fs.open_file(ino, false).ok()?;
+            let mut buf = vec![0u8; len];
+            let n = file.read_at(0, &mut buf).ok()?;
+            buf.truncate(n);
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        Self::parse_primary_user_ids(&text)
+    }
+
+    fn parse_primary_user_ids(text: &str) -> Option<(u32, u32)> {
+        for line in text.lines() {
+            let f: Vec<&str> = line.split(':').collect();
+            if f.len() < 6 {
+                continue;
+            }
+            let Ok(uid) = f[2].parse::<u32>() else {
+                continue;
+            };
+            let Ok(gid) = f[3].parse::<u32>() else {
+                continue;
+            };
+            if (1000..60000).contains(&uid) && f[5].starts_with("/home/") {
+                return Some((uid, gid));
+            }
+        }
+        None
+    }
+
     pub fn new(fs: Fs, hide_dotfiles: bool, uid: u32, gid: u32) -> Self {
         let read_only = fs.is_read_only();
         Self {
@@ -288,6 +328,12 @@ impl Driver {
             acl: None,
             volume_label: None,
         }
+    }
+
+    /// Ownership newly created files and directories are given.
+    pub fn set_creator_ids(&mut self, uid: u32, gid: u32) {
+        self.uid = uid;
+        self.gid = gid;
     }
 
     /// Present `label` as the volume label when the ext label is empty.
@@ -1385,6 +1431,20 @@ mod tests {
         };
         create(&driver, "\\ext4win-test", FILE_DIRECTORY_FILE, 0)
             .expect("create directory at root");
+    }
+
+    #[test]
+    fn primary_user_parsing() {
+        let passwd = "root:x:0:0::/root:/bin/bash\n\
+                      systemd:x:979:979::/var/lib/systemd:/usr/sbin/nologin\n\
+                      went:x:1000:1000:WentTheFox:/home/went:/bin/fish\n\
+                      other:x:1001:1001::/home/other:/bin/bash\n";
+        assert_eq!(Driver::parse_primary_user_ids(passwd), Some((1000, 1000)));
+        assert_eq!(
+            Driver::parse_primary_user_ids("root:x:0:0::/root:/bin/sh\n"),
+            None
+        );
+        assert_eq!(Driver::parse_primary_user_ids(""), None);
     }
 
     #[test]
