@@ -49,7 +49,9 @@ jobs:
       - name: Check the tag matches Cargo.toml
         run: |
           v=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.+)"/\1/')
-          [ "v$v" = "${{ steps.meta.outputs.tag }}" ] || { echo "tag ${{ steps.meta.outputs.tag }} does not match Cargo.toml version $v"; exit 1; }
+          tag="${{ steps.meta.outputs.tag }}"
+          tag="${tag#ext4win-}"   # release-please prefixes tags with the package name
+          [ "v$v" = "$tag" ] || { echo "tag ${{ steps.meta.outputs.tag }} does not match Cargo.toml version $v"; exit 1; }
 
       - name: Require a successful CI run for this exact commit
         id: ci

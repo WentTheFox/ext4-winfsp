@@ -1,7 +1,7 @@
 [package]
 name = "ext4win-tray"
 description = "Tray UI and automatic mount at logon for ext4win"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
