@@ -880,7 +880,11 @@ impl App {
                 NIIF_WARNING,
             );
         } else if !from_autostart {
-            self.balloon("ext4-winfsp", &format!("{letter}: {label} mounted"), NIIF_INFO);
+            self.balloon(
+                "ext4-winfsp",
+                &format!("{letter}: {label} mounted"),
+                NIIF_INFO,
+            );
         }
         self.refresh_tray();
     }

@@ -52,7 +52,9 @@ pub fn list_volumes() -> Result<Vec<DetectedVolume>, String> {
         .read(true)
         .write(true)
         .open(r"\\.\pipe\ext4-winfsp-broker")
-        .map_err(|e| format!("cannot reach ext4-winfsp-broker ({e}); is it installed and running?"))?;
+        .map_err(|e| {
+            format!("cannot reach ext4-winfsp-broker ({e}); is it installed and running?")
+        })?;
     pipe.write_all(b"LIST\n")
         .map_err(|e| format!("cannot ask ext4-winfsp-broker: {e}"))?;
     // The broker hangs up after its reply, and a read after that reports

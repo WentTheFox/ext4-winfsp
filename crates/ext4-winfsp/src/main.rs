@@ -850,7 +850,8 @@ fn running_mounts() -> Vec<u32> {
     while ok != 0 {
         let exe = String::from_utf16_lossy(&entry.szExeFile);
         let exe = exe.trim_end_matches('\0');
-        if exe.eq_ignore_ascii_case("ext4-winfsp.exe") && entry.th32ProcessID != std::process::id() {
+        if exe.eq_ignore_ascii_case("ext4-winfsp.exe") && entry.th32ProcessID != std::process::id()
+        {
             let name = wide_name(&stop_event_name(entry.th32ProcessID));
             let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
             if !event.is_null() {
