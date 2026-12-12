@@ -214,9 +214,13 @@ elevated), then mounts it read/write; declining offers read-only
 explicitly — a manual pick is never silently downgraded. Unmounting a
 remembered volume (from the menu, or with `ext4win unmount`) keeps it
 unmounted for the rest of the tray session; the next logon restores it
-again if its autostart is still ticked. Per-volume
-**Start automatically at logon** (menu: *Remembered volumes*) and
-**Forget this volume** control the list; forgetting does not unmount.
+again if its autostart is still ticked. Each volume appears once in the
+menu: a detected remembered volume is just its flat row (mounting uses its
+remembered letter and read-only choice), a mounted one carries its
+**Start automatically at logon** tick and **Forget this volume** in its
+top entry, and the *Remembered volumes* section is kept for what is not
+represented above — a disk that has not arrived yet, and image mounts.
+Forgetting does not unmount.
 
 The tray watches the mounts it started (it is told when each one mounts,
 fails, or exits) and reports failures with their reason. Mounts started

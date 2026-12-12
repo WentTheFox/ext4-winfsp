@@ -149,6 +149,17 @@ enum ChildState {
     Mounted,
 }
 
+/// One mounted child as copied out for menu building (the profile fields
+/// let a mounted remembered volume carry its autostart/forget controls in
+/// its one menu appearance).
+struct MountedEntry {
+    pid: u32,
+    text: String,
+    state: ChildState,
+    profile_key: Option<String>,
+    profile_autostart: Option<bool>,
+}
+
 struct Child {
     pid: u32,
     process: usize,
@@ -541,19 +552,22 @@ impl App {
     // -- spawning and watching mount children --
 
     /// Mount a volume clicked in the flat discovered-volumes list: on its
-    /// remembered letter if it has one, else the first free letter.
+    /// remembered letter and read-only choice if it has a profile, else on
+    /// the first free letter, read/write.  (The flat row is the only entry
+    /// for a detected remembered volume, so it has to carry the profile's
+    /// choices the old remembered entry used to.)
     fn mount_volume_flat(&mut self, volume: DetectedVolume) {
-        let preferred = self
+        let (preferred, read_only) = self
             .profiles
             .iter()
             .find(|p| p.uuid.eq_ignore_ascii_case(&volume.uuid))
-            .map(|p| p.letter)
-            .unwrap_or('D');
+            .map(|p| (p.letter, p.read_only))
+            .unwrap_or(('D', false));
         let Some(letter) = self.choose_letter(preferred) else {
             self.balloon("ext4win", "no free drive letter", NIIF_WARNING);
             return;
         };
-        self.mount_detected(volume, letter, false);
+        self.mount_detected(volume, letter, read_only);
     }
 
     /// Mount a detected disk volume the user picked in a menu.
@@ -1076,13 +1090,20 @@ impl App {
         if self.children.is_empty() {
             self.add_disabled(menu, "(no mounts)");
         } else {
-            let children: Vec<(u32, String, ChildState)> = self
+            let children: Vec<MountedEntry> = self
                 .children
                 .iter()
                 .map(|c| {
-                    (
-                        c.pid,
-                        format!(
+                    let key = c.profile_key();
+                    let autostart = key.as_deref().and_then(|k| {
+                        self.profiles
+                            .iter()
+                            .find(|p| p.key() == k)
+                            .map(|p| p.autostart)
+                    });
+                    MountedEntry {
+                        pid: c.pid,
+                        text: format!(
                             "{}: {} ({})",
                             c.letter,
                             c.label,
@@ -1092,20 +1113,22 @@ impl App {
                                 ChildState::Mounted => "read/write",
                             }
                         ),
-                        c.state,
-                    )
+                        state: c.state,
+                        profile_key: key,
+                        profile_autostart: autostart,
+                    }
                 })
                 .collect();
-            for (pid, text, state) in children {
+            for entry in children {
                 // SAFETY: plain menu creation.
                 let sub = unsafe { CreatePopupMenu() };
                 let letter = self
                     .children
                     .iter()
-                    .find(|c| c.pid == pid)
+                    .find(|c| c.pid == entry.pid)
                     .map(|c| c.letter)
                     .unwrap_or('?');
-                if state == ChildState::Mounted {
+                if entry.state == ChildState::Mounted {
                     self.add_action(
                         sub,
                         "Open in Explorer",
@@ -1115,8 +1138,23 @@ impl App {
                 } else {
                     self.add_disabled(sub, "(starting…)");
                 }
-                self.add_action(sub, "Unmount", MenuAction::UnmountPid(pid), false);
-                self.add_submenu(menu, &text, sub);
+                self.add_action(sub, "Unmount", MenuAction::UnmountPid(entry.pid), false);
+                if let (Some(key), Some(autostart)) = (&entry.profile_key, entry.profile_autostart)
+                {
+                    self.add_action(
+                        sub,
+                        "Start automatically at logon",
+                        MenuAction::ToggleProfileAutostart(key.clone()),
+                        autostart,
+                    );
+                    self.add_action(
+                        sub,
+                        "Forget this volume",
+                        MenuAction::ForgetProfile(key.clone()),
+                        false,
+                    );
+                }
+                self.add_submenu(menu, &entry.text, sub);
             }
         }
         for pid in &external {
@@ -1213,14 +1251,30 @@ impl App {
         }
         self.add_action(menu, "Mount an image…", MenuAction::MountImage, false);
 
-        self.add_separator(menu);
-
-        // Remembered volumes.
+        // Remembered volumes not already listed above.  A remembered disk
+        // volume that has been detected appears as its flat row (and, once
+        // mounted, in the top section — with its autostart/forget controls
+        // there), so listing it again here shows the same partition twice.
+        // What belongs here is only what is not represented above: a disk
+        // that has not arrived yet, and unmounted image profiles.
+        let remembered_visible: Vec<Profile> = self
+            .profiles
+            .iter()
+            .filter(|p| {
+                self.child_for_key(&p.key()).is_none()
+                    && !(matches!(&p.source, Source::Disk { .. })
+                        && self.detected.as_ref().is_some_and(|d| {
+                            d.iter().any(|v| v.uuid.eq_ignore_ascii_case(&p.uuid))
+                        }))
+            })
+            .cloned()
+            .collect();
         if self.profiles.is_empty() {
+            self.add_separator(menu);
             self.add_disabled(menu, "(no remembered volumes)");
-        } else {
-            let profiles: Vec<Profile> = self.profiles.clone();
-            for profile in &profiles {
+        } else if !remembered_visible.is_empty() {
+            self.add_separator(menu);
+            for profile in &remembered_visible {
                 // SAFETY: plain menu creation.
                 let sub = unsafe { CreatePopupMenu() };
                 let key = profile.key();
