@@ -21,17 +21,24 @@ pub struct DetectedVolume {
 }
 
 impl DetectedVolume {
-    /// The friendliest name available: ext label, then GPT partition name,
-    /// then the disk model with its partition number, then plain
-    /// disk/partition numbers.  Never a UUID fragment — nobody recognises
-    /// their volume as "volume 5ad1ee2f".
+    /// The friendliest name available: ext label first; otherwise the GPT
+    /// partition name and the disk model together ("root (Samsung SSD 980
+    /// PRO 500GB partition 2)"), because neither alone is recognisable to
+    /// everyone; then either on its own; then plain disk/partition numbers.
+    /// Never a UUID fragment — nobody recognises their volume as
+    /// "volume 5ad1ee2f".
     pub fn display_name(&self) -> String {
         if !self.label.is_empty() {
             self.label.clone()
-        } else if !self.partition_name.is_empty() {
-            self.partition_name.clone()
+        } else if !self.partition_name.is_empty() && !self.disk_name.is_empty() {
+            format!(
+                "{} ({} partition {})",
+                self.partition_name, self.disk_name, self.partition
+            )
         } else if !self.disk_name.is_empty() {
             format!("{} partition {}", self.disk_name, self.partition)
+        } else if !self.partition_name.is_empty() {
+            self.partition_name.clone()
         } else {
             format!("disk {} partition {}", self.disk, self.partition)
         }
@@ -161,7 +168,7 @@ mod tests {
         assert_eq!(v[1].partition_name, "linux");
         assert_eq!(v[1].disk_name, "Samsung SSD");
         assert_eq!(v[0].display_name(), "my stick");
-        assert_eq!(v[1].display_name(), "linux");
+        assert_eq!(v[1].display_name(), "linux (Samsung SSD partition 4)");
     }
 
     #[test]

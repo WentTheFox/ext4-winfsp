@@ -911,22 +911,29 @@ impl App {
                     } else {
                         " (read-only until trusted)"
                     };
-                    let base = if !volume.label.is_empty() || !volume.partition_name.is_empty() {
+                    // Compose without repeating the disk/partition numbers
+                    // that display_name() already carries: a label or GPT
+                    // name locates the volume by name, so follow it with the
+                    // numbers; a disk-model name already ends with them.
+                    let size = human_size(volume.length);
+                    let base = if !volume.label.is_empty() {
                         format!(
                             "{} — disk {} partition {}, {}{}",
-                            volume.display_name(),
-                            volume.disk,
-                            volume.partition,
-                            human_size(volume.length),
-                            suffix,
+                            volume.label, volume.disk, volume.partition, size, suffix
+                        )
+                    } else if !volume.partition_name.is_empty() && !volume.disk_name.is_empty() {
+                        format!(
+                            "{} — {} partition {}, {}{}",
+                            volume.partition_name, volume.disk_name, volume.partition, size, suffix
+                        )
+                    } else if !volume.partition_name.is_empty() {
+                        format!(
+                            "{} — disk {} partition {}, {}{}",
+                            volume.partition_name, volume.disk, volume.partition, size, suffix
                         )
                     } else {
-                        format!(
-                            "{}, {}{}",
-                            volume.display_name(),
-                            human_size(volume.length),
-                            suffix,
-                        )
+                        // display_name() is "… partition N" or "disk D partition N".
+                        format!("{}, {}{}", volume.display_name(), size, suffix)
                     };
                     match mounted_on {
                         Some((pid, letter, state)) => {
