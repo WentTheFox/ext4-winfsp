@@ -51,9 +51,15 @@ enum Command {
         #[arg(long)]
         ro: bool,
 
-        /// Show dotfiles with the HIDDEN attribute.
+        /// Show dotfiles with the HIDDEN attribute (the default; accepted
+        /// for compatibility with older scripts).
         #[arg(long)]
         hide_dotfiles: bool,
+
+        /// Show dotfiles as ordinary visible files instead of marking
+        /// them HIDDEN.
+        #[arg(long, conflicts_with = "hide_dotfiles")]
+        show_dotfiles: bool,
 
         /// ext4 uid to report as the current Windows user.  Unset: the
         /// volume's primary user (from /etc/passwd) is auto-detected, and
@@ -230,7 +236,8 @@ fn main() -> Result<()> {
             mut source,
             mut mountpoint,
             ro,
-            hide_dotfiles,
+            hide_dotfiles: _,
+            show_dotfiles,
             uid,
             gid,
             uid_map,
@@ -249,7 +256,7 @@ fn main() -> Result<()> {
                     .as_deref()
                     .context("mount needs a drive letter or directory")?,
                 ro,
-                hide_dotfiles,
+                !show_dotfiles,
                 uid,
                 gid,
                 &uid_map,

@@ -210,6 +210,11 @@ the mounts it starts go through the broker like the CLI does:
   mount time from the system drive icon on that machine (nothing of
   Microsoft's is shipped) and the badge is removed again on unmount;
   already-open Explorer windows pick the icon up on refresh.
+* Dotfiles carry the Windows HIDDEN attribute by default; tick
+  **Hide dotfiles (HIDDEN attribute)** off in the tray menu to show them
+  normally. The choice (also `hide_dotfiles` under `[settings]` in
+  `mounts.ini`) applies to mounts started after the change — remount a
+  running volume to change it.
 
 Tick **Start tray at logon** in the menu (an `HKCU\…\Run` entry for the
 current user; the installer never sets it, because it runs elevated and a
@@ -327,6 +332,9 @@ to the mounting account — otherwise the primary user's home directory would
 be owned by a synthetic SID and inaccessible even elevated. Ids left out get
 SIDs no account has, so only the "other" bits reach them.
 `--no-permissions` goes back to showing every file as open to every user.
+Dotfiles (names starting with `.`) are marked with the Windows HIDDEN
+attribute by default (`--show-dotfiles` turns that off), so they follow
+Explorer's hidden-files setting like native dotfiles would.
 When the owner and group are one account (a private group, uid 1000 gid 1000)
 their entries merge in a Windows ACL, so changing the owner's permissions
 leaves the group bits as they were.

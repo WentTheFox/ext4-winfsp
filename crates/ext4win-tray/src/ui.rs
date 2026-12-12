@@ -84,7 +84,7 @@ impl SpawnSpec {
         }
     }
 
-    fn args(&self, letter: char, read_only: bool) -> Vec<String> {
+    fn args(&self, letter: char, read_only: bool, hide_dotfiles: bool) -> Vec<String> {
         let mut args = vec!["mount".to_string()];
         match self {
             SpawnSpec::Disk {
@@ -103,6 +103,13 @@ impl SpawnSpec {
         if read_only {
             args.push("--ro".into());
         }
+        // Dotfiles get the Windows HIDDEN attribute unless the user
+        // turned that off in the tray menu.
+        args.push(if hide_dotfiles {
+            "--hide-dotfiles".into()
+        } else {
+            "--show-dotfiles".into()
+        });
         args.push(format!("{letter}:"));
         args
     }
@@ -207,6 +214,7 @@ enum MenuAction {
     ToggleProfileAutostart(String),
     ForgetProfile(String),
     ToggleTrayAutostart,
+    ToggleHideDotfiles,
     Refresh,
     About,
     Exit,
@@ -253,6 +261,9 @@ struct App {
     /// re-enabling the profile's autostart); a tray restart starts clean,
     /// which is the "mount at logon" the profile actually asked for.
     autostart_suppressed: HashSet<String>,
+    /// Present dotfiles with the Windows HIDDEN attribute on mounts this
+    /// tray starts (persisted in mounts.ini `[settings]`).
+    hide_dotfiles: bool,
 }
 
 /// A mount the user asked for read/write that first needs trust.
@@ -283,6 +294,13 @@ impl App {
             trust_ready: false,
             trust_ready_seq: 0,
             autostart_suppressed: HashSet::new(),
+            hide_dotfiles: config::load_settings().hide_dotfiles,
+        }
+    }
+
+    fn settings(&self) -> config::Settings {
+        config::Settings {
+            hide_dotfiles: self.hide_dotfiles,
         }
     }
 
@@ -745,9 +763,11 @@ impl App {
 
     fn spawn_child(&mut self, request: SpawnRequest) -> Result<(), String> {
         let label = request.spec.label();
-        let args = request
-            .spec
-            .args(request.letter, request.effective_read_only);
+        let args = request.spec.args(
+            request.letter,
+            request.effective_read_only,
+            self.hide_dotfiles,
+        );
         let spawned = mounts::spawn_mount(&self.ext4win, &args)?;
         let pid = spawned.pid;
         let hwnd = self.hwnd as usize;
@@ -920,7 +940,7 @@ impl App {
         } else {
             return;
         }
-        if let Err(e) = config::save(&self.profiles) {
+        if let Err(e) = config::save(&self.profiles, &self.settings()) {
             config::log_line(&format!("cannot save mounts.ini: {e}"));
         }
     }
@@ -1377,6 +1397,12 @@ impl App {
             MenuAction::ToggleTrayAutostart,
             tray_autostart_enabled(),
         );
+        self.add_action(
+            menu,
+            "Hide dotfiles (HIDDEN attribute)",
+            MenuAction::ToggleHideDotfiles,
+            self.hide_dotfiles,
+        );
         self.add_action(menu, "Refresh disks", MenuAction::Refresh, false);
         self.add_action(menu, "About ext4win tray…", MenuAction::About, false);
         self.add_separator(menu);
@@ -1435,7 +1461,7 @@ impl App {
                     p.autostart = !p.autostart;
                     now_on = p.autostart;
                 }
-                if let Err(e) = config::save(&self.profiles) {
+                if let Err(e) = config::save(&self.profiles, &self.settings()) {
                     config::log_line(&format!("cannot save mounts.ini: {e}"));
                 }
                 if now_on {
@@ -1446,7 +1472,7 @@ impl App {
             MenuAction::ForgetProfile(key) => {
                 self.autostart_suppressed.remove(&key);
                 self.profiles.retain(|p| p.key() != key);
-                if let Err(e) = config::save(&self.profiles) {
+                if let Err(e) = config::save(&self.profiles, &self.settings()) {
                     config::log_line(&format!("cannot save mounts.ini: {e}"));
                 }
                 self.refresh_tray();
@@ -1465,6 +1491,21 @@ impl App {
                     ),
                     Err(e) => self.balloon("ext4win", &e, NIIF_ERROR),
                 }
+            }
+            MenuAction::ToggleHideDotfiles => {
+                self.hide_dotfiles = !self.hide_dotfiles;
+                if let Err(e) = config::save(&self.profiles, &self.settings()) {
+                    config::log_line(&format!("cannot save mounts.ini: {e}"));
+                }
+                self.balloon(
+                    "ext4win",
+                    if self.hide_dotfiles {
+                        "Dotfiles will be marked HIDDEN on mounts started from now on (remount to change running ones)."
+                    } else {
+                        "Dotfiles will be shown normally on mounts started from now on (remount to change running ones)."
+                    },
+                    NIIF_INFO,
+                );
             }
             MenuAction::Refresh => self.start_scan(),
             MenuAction::About => {
@@ -1924,7 +1965,7 @@ unsafe extern "system" fn wnd_proc(
             // Create the (empty) config now so the tip shows once, not at
             // every start until the first mount is remembered.
             let empty: Vec<Profile> = Vec::new();
-            if let Err(e) = config::save(&empty) {
+            if let Err(e) = config::save(&empty, &app.settings()) {
                 config::log_line(&format!("cannot create mounts.ini: {e}"));
             }
         }
@@ -2141,7 +2182,7 @@ pub fn selftest() -> i32 {
     }];
     check(
         "config round-trip",
-        config::parse(&config::serialize(&sample)) == sample,
+        config::parse(&config::serialize(&sample, &config::Settings::default())) == sample,
         &mut lines,
         &mut ok,
     );

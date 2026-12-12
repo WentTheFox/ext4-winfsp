@@ -80,6 +80,21 @@ pub fn config_path() -> Option<PathBuf> {
         .map(|d| d.join("ext4win").join("mounts.ini"))
 }
 
+/// Global tray preferences (the `[settings]` stanza of mounts.ini).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// Present dotfiles with the Windows HIDDEN attribute (default).
+    pub hide_dotfiles: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            hide_dotfiles: true,
+        }
+    }
+}
+
 pub fn load() -> Vec<Profile> {
     let Some(path) = config_path() else {
         return Vec::new();
@@ -90,14 +105,24 @@ pub fn load() -> Vec<Profile> {
     }
 }
 
+pub fn load_settings() -> Settings {
+    let Some(path) = config_path() else {
+        return Settings::default();
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => parse_settings(&text),
+        Err(_) => Settings::default(),
+    }
+}
+
 /// Write the profiles atomically (temp file + rename), creating the
 /// directory.  Hand edits between runs survive as long as they parse.
-pub fn save(profiles: &[Profile]) -> Result<(), String> {
+pub fn save(profiles: &[Profile], settings: &Settings) -> Result<(), String> {
     let path = config_path().ok_or("LOCALAPPDATA is not set")?;
     let dir = path.parent().ok_or("config path has no directory")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let tmp = path.with_extension("ini.tmp");
-    std::fs::write(&tmp, serialize(profiles))
+    std::fs::write(&tmp, serialize(profiles, settings))
         .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
     Ok(())
@@ -202,12 +227,45 @@ pub fn parse(text: &str) -> Vec<Profile> {
     out
 }
 
-pub fn serialize(profiles: &[Profile]) -> String {
+/// Parse the `[settings]` stanza; absent keys keep their defaults.
+pub fn parse_settings(text: &str) -> Settings {
+    let mut settings = Settings::default();
+    let mut in_settings = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_settings = line.eq_ignore_ascii_case("[settings]");
+            continue;
+        }
+        if !in_settings {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("hide_dotfiles") {
+                settings.hide_dotfiles = parse_bool(value);
+            }
+        }
+    }
+    settings
+}
+
+pub fn serialize(profiles: &[Profile], settings: &Settings) -> String {
     let mut out = String::from(
         "# Remembered ext4win mounts.  The tray rewrites this file; hand edits\n\
          # are picked up at the next tray start.  Disk mounts are found again\n\
          # by filesystem UUID, so the disk/partition numbers may go stale.\n",
     );
+    out.push_str(&format!(
+        "\n[settings]\nhide_dotfiles={}\n",
+        if settings.hide_dotfiles {
+            "true"
+        } else {
+            "false"
+        }
+    ));
     for p in profiles {
         out.push_str("\n[mount]\n");
         if !p.uuid.is_empty() {
@@ -299,7 +357,21 @@ mod tests {
             },
         };
         let profiles = vec![disk_profile(), image];
-        assert_eq!(parse(&serialize(&profiles)), profiles);
+        assert_eq!(parse(&serialize(&profiles, &Settings::default())), profiles);
+    }
+
+    #[test]
+    fn settings_round_trip_and_default() {
+        assert!(Settings::default().hide_dotfiles);
+        assert!(parse_settings("").hide_dotfiles);
+        assert!(parse_settings("[settings]\nhide_dotfiles=true\n").hide_dotfiles);
+        assert!(!parse_settings("[settings]\nhide_dotfiles=false\n").hide_dotfiles);
+        // A hide_dotfiles key inside a [mount] stanza is not a setting.
+        assert!(parse_settings("[mount]\nhide_dotfiles=false\n").hide_dotfiles);
+        let off = Settings {
+            hide_dotfiles: false,
+        };
+        assert_eq!(parse_settings(&serialize(&[], &off)), off);
     }
 
     #[test]
