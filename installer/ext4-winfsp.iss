@@ -133,6 +133,13 @@ begin
   Sc('stop ext4win-broker');
   Sc('delete ext4win-broker');
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM ext4win-tray.exe /F', '', SW_HIDE, ewWaitUntilTerminated, code);
+  // A silent in-place upgrade reuses the previous install directory and
+  // does not remove files the new version no longer installs, so delete
+  // the old-named binaries explicitly.
+  DeleteFile(ExpandConstant('{app}\ext4win.exe'));
+  DeleteFile(ExpandConstant('{app}\ext4win-broker.exe'));
+  DeleteFile(ExpandConstant('{app}\ext4win-tray.exe'));
+  DeleteFile(ExpandConstant('{app}\ext4win.ico'));
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
