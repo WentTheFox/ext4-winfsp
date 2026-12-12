@@ -32,7 +32,7 @@ use crate::journal::Journal;
 /// The `name` we pass to `ext2fs_open2` encodes the registry slot holding the
 /// backend for this mount.  libext2fs copies the string into `fs->device_name`,
 /// which keeps error messages meaningful.
-const PREFIX: &str = "ext4win:";
+const PREFIX: &str = "ext4-winfsp:";
 
 /// Incompat feature bit marking a log that may still need replay.
 const FS_FEATURE_RECOVER: u32 = 0x4;
@@ -827,7 +827,7 @@ unsafe impl Sync for ManagerHolder {}
 
 static MANAGER: ManagerHolder = ManagerHolder(sys::struct_io_manager {
     magic: sys::EXT2_ET_MAGIC_IO_MANAGER as Errcode,
-    name: c"ext4win io manager".as_ptr(),
+    name: c"ext4-winfsp io manager".as_ptr(),
     open: Some(io_open),
     close: Some(io_close),
     set_blksize: Some(io_set_blksize),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate ext4win.ico (and ext4win-idle.ico) for the tray.
+"""Generate ext4-winfsp.ico (and ext4-winfsp-idle.ico) for the tray.
 
 A hard-disk cylinder on a dark rounded tile: green for the mounted/normal
 state, grey for the idle state (nothing mounted, or a volume is still being
@@ -121,7 +121,7 @@ def main():
         body_bottom=(0x5C, 0x5C, 0x5C),
         band=(0x40, 0x40, 0x40),
     )
-    for name, palette in (("ext4win.ico", green), ("ext4win-idle.ico", grey)):
+    for name, palette in (("ext4-winfsp.ico", green), ("ext4-winfsp-idle.ico", grey)):
         images = [(size, draw(size, **palette)) for size in (16, 32, 48)]
         write_ico(HERE / name, images)
     return 0

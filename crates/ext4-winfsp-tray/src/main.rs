@@ -1,10 +1,10 @@
-//! `ext4win-tray`: the system-tray face of ext4win.
+//! `ext4-winfsp-tray`: the system-tray face of ext4-winfsp.
 //!
 //! The tray runs in the logged-on user's session (a mount's drive letter
 //! only exists there), starts at logon when its owner ticks "Start tray at
 //! logon", and restores every remembered mount — by filesystem UUID, so a
 //! disk that moved ports or renumbered is still found.  Mounts it starts are
-//! ordinary hidden `ext4win mount` children, watched through a pipe.
+//! ordinary hidden `ext4-winfsp mount` children, watched through a pipe.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -50,7 +50,7 @@ fn main() -> std::process::ExitCode {
     }
     #[cfg(not(windows))]
     {
-        eprintln!("ext4win-tray only runs on Windows");
+        eprintln!("ext4-winfsp-tray only runs on Windows");
         std::process::ExitCode::FAILURE
     }
 }
@@ -60,7 +60,7 @@ fn show_help() {
     use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
 
     let text: Vec<u16> = format!(
-        "ext4win-tray {}\n\n\
+        "ext4-winfsp-tray {}\n\n\
          Run with no arguments for the tray icon.\n\n\
          --autostart-on    start the tray at logon (also in its menu)\n\
          --autostart-off   stop starting at logon\n\
@@ -74,7 +74,7 @@ fn show_help() {
     .encode_utf16()
     .chain(std::iter::once(0))
     .collect();
-    let title: Vec<u16> = "ext4win tray"
+    let title: Vec<u16> = "ext4-winfsp tray"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();

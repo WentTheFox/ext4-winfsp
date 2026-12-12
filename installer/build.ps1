@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Build dist\ext4win-setup-<version>.exe.
+  Build dist\ext4-winfsp-setup-<version>.exe.
 
 .DESCRIPTION
   Expects `cargo build --release` to have been run, and Inno Setup 6 (ISCC.exe)
@@ -28,7 +28,7 @@ if (-not (Test-Path $msi)) {
 $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLower()
 if ($hash -ne $pin.sha256) { throw "WinFsp MSI hash mismatch: got $hash, expected $($pin.sha256)" }
 
-foreach ($f in 'ext4win.exe', 'ext4win-broker.exe', 'ext4win-tray.exe', 'winfsp-x64.dll') {
+foreach ($f in 'ext4-winfsp.exe', 'ext4-winfsp-broker.exe', 'ext4-winfsp-tray.exe', 'winfsp-x64.dll') {
     if (-not (Test-Path "$root\target\release\$f")) { throw "missing target\release\$f (run cargo build --release)" }
 }
 
@@ -36,10 +36,10 @@ $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
 if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
 if (-not (Test-Path $iscc)) { throw 'Inno Setup 6 (ISCC.exe) not found' }
 
-& $iscc "/DAppVersion=$Version" "/DWinFspMsi=payload\$($pin.asset)" "$PSScriptRoot\ext4win.iss"
+& $iscc "/DAppVersion=$Version" "/DWinFspMsi=payload\$($pin.asset)" "$PSScriptRoot\ext4-winfsp.iss"
 if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
 
-$setup = Get-ChildItem "$root\dist\ext4win-setup-$Version.exe"
+$setup = Get-ChildItem "$root\dist\ext4-winfsp-setup-$Version.exe"
 $sum = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
 "$sum *$($setup.Name)" | Set-Content "$($setup.FullName).sha256" -Encoding ascii
 Write-Host "built $($setup.FullName)"

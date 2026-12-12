@@ -1,6 +1,6 @@
 [package]
-name = "ext4win-broker"
-description = "Privileged helper that opens raw disks and hands the handle to an unprivileged ext4win"
+name = "ext4-winfsp-broker"
+description = "Privileged helper that opens raw disks and hands the handle to an unprivileged ext4-winfsp"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "ext4win-broker"
+name = "ext4-winfsp-broker"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]

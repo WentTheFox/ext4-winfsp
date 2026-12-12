@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Smoke test for ext4win-tray.exe: its self-test, the HKCU logon entry toggle
+  Smoke test for ext4-winfsp-tray.exe: its self-test, the HKCU logon entry toggle
   (--autostart-on/-off), and a real GUI start (window exists and stays
   hidden, a second launch exits at once via the single-instance mutex).
 
@@ -13,8 +13,8 @@ param(
     [string]$Bin = (Join-Path $PSScriptRoot '..\target\release')
 )
 $ErrorActionPreference = 'Stop'
-$tray = Join-Path $Bin 'ext4win-tray.exe'
-if (-not (Test-Path $tray)) { throw "missing $tray (run cargo build --release -p ext4win-tray)" }
+$tray = Join-Path $Bin 'ext4-winfsp-tray.exe'
+if (-not (Test-Path $tray)) { throw "missing $tray (run cargo build --release -p ext4-winfsp-tray)" }
 $tray = (Resolve-Path $tray).Path
 $script:failures = 0
 
@@ -42,25 +42,25 @@ try {
     # ---- self-test -----------------------------------------------------------
     $code = Run-Tray '--selftest'
     Assert ($code -eq 0) "--selftest exits 0"
-    $result = Join-Path $env:LOCALAPPDATA 'ext4win\tray-selftest.txt'
-    if (-not $env:LOCALAPPDATA) { $result = Join-Path $env:TEMP 'ext4win-tray-selftest.txt' }
+    $result = Join-Path $env:LOCALAPPDATA 'ext4-winfsp\tray-selftest.txt'
+    if (-not $env:LOCALAPPDATA) { $result = Join-Path $env:TEMP 'ext4-winfsp-tray-selftest.txt' }
     Assert ((Test-Path $result) -and ((Get-Content $result -Raw) -match '(?m)^OK$')) "self-test report ends OK ($result)"
 
     # ---- logon autostart toggle ---------------------------------------------
     $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     $code = Run-Tray '--autostart-on'
     Assert ($code -eq 0) '--autostart-on exits 0'
-    $value = (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).'ext4win-tray'
+    $value = (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).'ext4-winfsp-tray'
     Assert ($value -match [regex]::Escape($tray)) "Run entry points at the tray ($value)"
     $code = Run-Tray '--autostart-off'
     Assert ($code -eq 0) '--autostart-off exits 0'
-    Assert (-not (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).'ext4win-tray') 'Run entry removed'
+    Assert (-not (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).'ext4-winfsp-tray') 'Run entry removed'
 
     # ---- a real start ---------------------------------------------------------
     $trayProc = Start-Process $tray -PassThru
     $hwnd = [IntPtr]::Zero
     foreach ($i in 1..50) {
-        $hwnd = [TrayWindow]::FindWindowW('ext4winTrayWindow', 'ext4win tray')
+        $hwnd = [TrayWindow]::FindWindowW('ext4-winfspTrayWindow', 'ext4-winfsp tray')
         if ($hwnd -ne [IntPtr]::Zero) { break }
         Start-Sleep -Milliseconds 100
     }

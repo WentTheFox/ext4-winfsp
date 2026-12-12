@@ -34,8 +34,8 @@ use crate::broker::{human_size, DetectedVolume};
 use crate::config::{self, Profile, Source};
 use crate::mounts::{self, Failure};
 
-const CLASS_NAME: &str = "ext4winTrayWindow";
-const TITLE: &str = "ext4win tray";
+const CLASS_NAME: &str = "ext4-winfspTrayWindow";
+const TITLE: &str = "ext4-winfsp tray";
 const TRAY_ID: u32 = 1;
 
 const WM_TRAYICON: u32 = WM_APP + 1;
@@ -240,11 +240,11 @@ struct App {
     icon_idle: usize,
     notify_handle: usize,
     taskbar_created: u32,
-    ext4win: PathBuf,
+    ext4_winfsp: PathBuf,
     /// Last balloon per profile key, to avoid nagging on repeated failures.
     balloon_at: HashMap<String, Instant>,
     /// A read/write mount waiting for administrator trust approval (the
-    /// elevated `ext4win-broker trust` is running or its rescan is).
+    /// elevated `ext4-winfsp-broker trust` is running or its rescan is).
     pending_trust: Option<PendingMount>,
     /// The elevated trust process has exited successfully; the pending
     /// mount resumes at the next scan.  (A device-change rescan while the
@@ -284,11 +284,11 @@ impl App {
             scan_seq: 0,
             children: Vec::new(),
             actions: Vec::new(),
-            icon: load_icon(include_bytes!("../ext4win.ico")),
-            icon_idle: load_icon(include_bytes!("../ext4win-idle.ico")),
+            icon: load_icon(include_bytes!("../ext4-winfsp.ico")),
+            icon_idle: load_icon(include_bytes!("../ext4-winfsp-idle.ico")),
             notify_handle: 0,
             taskbar_created: register_taskbar_created(),
-            ext4win: mounts::ext4win_path(),
+            ext4_winfsp: mounts::ext4_winfsp_path(),
             balloon_at: HashMap::new(),
             pending_trust: None,
             trust_ready: false,
@@ -407,9 +407,9 @@ impl App {
             }
         }
         if parts.is_empty() {
-            "ext4win tray — click to mount an ext4 volume".to_string()
+            "ext4-winfsp tray — click to mount an ext4 volume".to_string()
         } else {
-            let text = format!("ext4win: {}", parts.join(", "));
+            let text = format!("ext4-winfsp: {}", parts.join(", "));
             text.chars().take(120).collect()
         }
     }
@@ -521,7 +521,7 @@ impl App {
                     let Some(letter) = self.choose_letter(profile.letter) else {
                         self.balloon_once(
                             &profile.key(),
-                            "ext4win",
+                            "ext4-winfsp",
                             &format!("no free drive letter for {}", profile.display_name()),
                             NIIF_WARNING,
                         );
@@ -599,7 +599,7 @@ impl App {
             .map(|p| (p.letter, p.read_only))
             .unwrap_or(('D', false));
         let Some(letter) = self.choose_letter(preferred) else {
-            self.balloon("ext4win", "no free drive letter", NIIF_WARNING);
+            self.balloon("ext4-winfsp", "no free drive letter", NIIF_WARNING);
             return;
         };
         self.mount_detected(volume, letter, read_only);
@@ -619,7 +619,7 @@ impl App {
         if !read_only && !volume.trusted {
             if self.pending_trust.is_some() {
                 self.balloon(
-                    "ext4win",
+                    "ext4-winfsp",
                     "Waiting for administrator approval for another volume first…",
                     NIIF_WARNING,
                 );
@@ -632,7 +632,7 @@ impl App {
             match self.launch_elevated_trust(&volume.uuid) {
                 Ok(()) => {
                     self.balloon(
-                        "ext4win",
+                        "ext4-winfsp",
                         &format!(
                             "Waiting for administrator approval to enable read/write for {}…",
                             volume.display_name()
@@ -668,19 +668,19 @@ impl App {
             from_autostart: false,
         };
         if let Err(e) = self.spawn_child(request) {
-            self.report_error("ext4win: mount failed", &e);
+            self.report_error("ext4-winfsp: mount failed", &e);
         }
     }
 
-    /// Ask for elevation to run `ext4win-broker trust <uuid>`, then report
+    /// Ask for elevation to run `ext4-winfsp-broker trust <uuid>`, then report
     /// its exit code back on WM_TRUST_DONE from a blocking wait thread.
     fn launch_elevated_trust(&self, uuid: &str) -> Result<(), String> {
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
 
-        let broker = match self.ext4win.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => dir.join("ext4win-broker.exe"),
-            _ => PathBuf::from("ext4win-broker.exe"),
+        let broker = match self.ext4_winfsp.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join("ext4-winfsp-broker.exe"),
+            _ => PathBuf::from("ext4-winfsp-broker.exe"),
         };
         let verb = wide("runas");
         let file = wide(&broker.to_string_lossy());
@@ -738,14 +738,14 @@ impl App {
         let text = format!(
             "{} is not enabled for read/write mount ({reason}).\n\n\
              An administrator must trust this volume first:\n\
-             ext4win-broker trust {}\n\n\
+             ext4-winfsp-broker trust {}\n\n\
              Mount it read-only on {letter}: instead?",
             volume.display_name(),
             volume.uuid,
             letter = letter,
         );
         let text_w = wide(&text);
-        let title_w = wide("ext4win: read/write not enabled");
+        let title_w = wide("ext4-winfsp: read/write not enabled");
         // SAFETY: valid strings/window.  4 = MB_YESNO, 0x30 = MB_ICONWARNING.
         let answer = unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
@@ -768,7 +768,7 @@ impl App {
             request.effective_read_only,
             self.hide_dotfiles,
         );
-        let spawned = mounts::spawn_mount(&self.ext4win, &args)?;
+        let spawned = mounts::spawn_mount(&self.ext4_winfsp, &args)?;
         let pid = spawned.pid;
         let hwnd = self.hwnd as usize;
         let pipe = spawned.pipe_read;
@@ -810,7 +810,7 @@ impl App {
             // time anything else can report, and a balloon nobody notices
             // (focus assist, a glance away) must not be the only signal.
             self.balloon(
-                "ext4win",
+                "ext4-winfsp",
                 &format!("Mounting {} on {}:…", label, request.letter),
                 NIIF_INFO,
             );
@@ -842,9 +842,9 @@ impl App {
             }
         }
         if let Err(e) =
-            mounts::spawn_detached(&self.ext4win, &["unmount".to_string(), pid.to_string()])
+            mounts::spawn_detached(&self.ext4_winfsp, &["unmount".to_string(), pid.to_string()])
         {
-            self.balloon("ext4win", &e, NIIF_ERROR);
+            self.balloon("ext4-winfsp", &e, NIIF_ERROR);
         }
     }
 
@@ -872,15 +872,15 @@ impl App {
         self.remember_mount(pid);
         if let Some(uuid) = trust_notice {
             self.balloon(
-                "ext4win",
+                "ext4-winfsp",
                 &format!(
                     "{letter}: {label} mounted read-only. For read/write, run as \
-                     administrator: ext4win-broker trust {uuid}"
+                     administrator: ext4-winfsp-broker trust {uuid}"
                 ),
                 NIIF_WARNING,
             );
         } else if !from_autostart {
-            self.balloon("ext4win", &format!("{letter}: {label} mounted"), NIIF_INFO);
+            self.balloon("ext4-winfsp", &format!("{letter}: {label} mounted"), NIIF_INFO);
         }
         self.refresh_tray();
     }
@@ -991,13 +991,13 @@ impl App {
                 };
                 if child.from_autostart {
                     let key = child.profile_key().unwrap_or_else(|| child.label.clone());
-                    self.balloon_once(&key, "ext4win: mount failed", &text, NIIF_ERROR);
+                    self.balloon_once(&key, "ext4-winfsp: mount failed", &text, NIIF_ERROR);
                 } else {
                     let log = config::log_path()
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "the tray log".into());
                     self.report_error(
-                        "ext4win: mount failed",
+                        "ext4-winfsp: mount failed",
                         &format!("{text}\n\nDetails were written to {log}."),
                     );
                 }
@@ -1025,7 +1025,7 @@ impl App {
                         child.output
                     ));
                     self.balloon(
-                        "ext4win",
+                        "ext4-winfsp",
                         &format!("{}: {} unmounted unexpectedly", child.letter, child.label),
                         NIIF_WARNING,
                     );
@@ -1208,7 +1208,7 @@ impl App {
             );
             self.add_submenu(
                 menu,
-                &format!("ext4win mount (pid {pid}, started elsewhere)"),
+                &format!("ext4-winfsp mount (pid {pid}, started elsewhere)"),
                 sub,
             );
         }
@@ -1404,7 +1404,7 @@ impl App {
             self.hide_dotfiles,
         );
         self.add_action(menu, "Refresh disks", MenuAction::Refresh, false);
-        self.add_action(menu, "About ext4win tray…", MenuAction::About, false);
+        self.add_action(menu, "About ext4-winfsp tray…", MenuAction::About, false);
         self.add_separator(menu);
         self.add_action(menu, "Exit (keep mounts running)", MenuAction::Exit, false);
     }
@@ -1447,7 +1447,7 @@ impl App {
                 };
                 if result as isize <= 32 {
                     self.balloon(
-                        "ext4win",
+                        "ext4-winfsp",
                         &format!("cannot open {letter}: in Explorer"),
                         NIIF_ERROR,
                     );
@@ -1481,7 +1481,7 @@ impl App {
                 let on = !tray_autostart_enabled();
                 match set_tray_autostart(on) {
                     Ok(()) => self.balloon(
-                        "ext4win",
+                        "ext4-winfsp",
                         if on {
                             "The tray will start at logon and restore remembered mounts."
                         } else {
@@ -1489,7 +1489,7 @@ impl App {
                         },
                         NIIF_INFO,
                     ),
-                    Err(e) => self.balloon("ext4win", &e, NIIF_ERROR),
+                    Err(e) => self.balloon("ext4-winfsp", &e, NIIF_ERROR),
                 }
             }
             MenuAction::ToggleHideDotfiles => {
@@ -1498,7 +1498,7 @@ impl App {
                     config::log_line(&format!("cannot save mounts.ini: {e}"));
                 }
                 self.balloon(
-                    "ext4win",
+                    "ext4-winfsp",
                     if self.hide_dotfiles {
                         "Dotfiles will be marked HIDDEN on mounts started from now on (remount to change running ones)."
                     } else {
@@ -1510,7 +1510,7 @@ impl App {
             MenuAction::Refresh => self.start_scan(),
             MenuAction::About => {
                 let text = wide(&format!(
-                    "ext4win tray {}\n\n\
+                    "ext4-winfsp tray {}\n\n\
                      Click the icon to mount or unmount ext4 volumes.\n\
                      Volumes mounted from here are remembered (by UUID) and \
                      brought back when the tray starts at logon.\n\n\
@@ -1524,7 +1524,7 @@ impl App {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "?".into()),
                 ));
-                let title = wide("About ext4win tray");
+                let title = wide("About ext4-winfsp tray");
                 // SAFETY: valid strings and window.
                 unsafe {
                     windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
@@ -1555,7 +1555,7 @@ impl App {
                 });
                 let Some(volume) = volume else {
                     self.balloon(
-                        "ext4win",
+                        "ext4-winfsp",
                         &format!(
                             "{} is not present right now (waiting for its disk)",
                             profile.display_name()
@@ -1565,7 +1565,7 @@ impl App {
                     return;
                 };
                 let Some(letter) = self.choose_letter(profile.letter) else {
-                    self.balloon("ext4win", "no free drive letter", NIIF_WARNING);
+                    self.balloon("ext4-winfsp", "no free drive letter", NIIF_WARNING);
                     return;
                 };
                 self.mount_detected(volume, letter, profile.read_only);
@@ -1573,14 +1573,14 @@ impl App {
             Source::Image { path } => {
                 if !path.exists() {
                     self.balloon(
-                        "ext4win",
+                        "ext4-winfsp",
                         &format!("{} does not exist", path.display()),
                         NIIF_WARNING,
                     );
                     return;
                 }
                 let Some(letter) = self.choose_letter(profile.letter) else {
-                    self.balloon("ext4win", "no free drive letter", NIIF_WARNING);
+                    self.balloon("ext4-winfsp", "no free drive letter", NIIF_WARNING);
                     return;
                 };
                 let _ = self.spawn_child(SpawnRequest {
@@ -1612,7 +1612,7 @@ impl App {
         loop {
             let free = self.free_letters_now();
             if free.is_empty() {
-                self.balloon("ext4win", "no free drive letter", NIIF_WARNING);
+                self.balloon("ext4-winfsp", "no free drive letter", NIIF_WARNING);
                 return;
             }
             self.actions.clear();
@@ -1709,7 +1709,7 @@ fn app_of(hwnd: HWND) -> Option<&'static mut App> {
 // ---- HKCU Run entry (the tray's own logon autostart) ----------------------------
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "ext4win-tray";
+const RUN_VALUE: &str = "ext4-winfsp-tray";
 
 pub fn tray_autostart_enabled() -> bool {
     autostart_value().is_some_and(|v| {
@@ -1956,8 +1956,8 @@ unsafe extern "system" fn wnd_proc(
         app.add_tray_icon();
         if !config::config_path().is_some_and(|p| p.exists()) {
             app.balloon(
-                "ext4win tray",
-                "Click the ext4win icon here to mount an ext4 disk partition or \
+                "ext4-winfsp tray",
+                "Click the ext4-winfsp icon here to mount an ext4 disk partition or \
                  image. Mounts made from the tray are remembered and restored \
                  at logon when \"Start tray at logon\" below is ticked.",
                 NIIF_INFO,
@@ -2077,7 +2077,7 @@ pub fn run() -> i32 {
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     // One tray per session: a second launch asks the first to show its menu.
-    let mutex_name = wide("Local\\ext4win-tray");
+    let mutex_name = wide("Local\\ext4-winfsp-tray");
     // SAFETY: plain mutex creation.  The handle is intentionally leaked for
     // the life of the process (releasing it would free the name).
     let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr()) };
@@ -2218,7 +2218,7 @@ pub fn selftest() -> i32 {
     );
     check(
         "icon parses",
-        load_icon(include_bytes!("../ext4win.ico")) != 0,
+        load_icon(include_bytes!("../ext4-winfsp.ico")) != 0,
         &mut lines,
         &mut ok,
     );

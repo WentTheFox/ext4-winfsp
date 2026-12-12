@@ -50,7 +50,7 @@ jobs:
         run: |
           v=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.+)"/\1/')
           tag="${{ steps.meta.outputs.tag }}"
-          tag="${tag#ext4win-}"   # release-please prefixes tags with the package name
+          tag="${tag#ext4-winfsp-}"   # release-please prefixes tags with the package name
           [ "v$v" = "$tag" ] || { echo "tag ${{ steps.meta.outputs.tag }} does not match Cargo.toml version $v"; exit 1; }
 
       - name: Require a successful CI run for this exact commit
@@ -67,20 +67,20 @@ jobs:
           esac
 
       - name: Download the installer CI built and tested
-        run: gh run download "${{ steps.ci.outputs.id }}" --name ext4win-setup --dir dist
+        run: gh run download "${{ steps.ci.outputs.id }}" --name ext4-winfsp-setup --dir dist
 
       - name: Verify the checksum and the version
         working-directory: dist
         run: |
-          sha256sum --check ext4win-setup-*.exe.sha256
+          sha256sum --check ext4-winfsp-setup-*.exe.sha256
           v="${{ steps.meta.outputs.tag }}"
           v="${v#v}"
-          ls "ext4win-setup-$v.exe" || { echo "::error::the CI artifact is not ext4win-setup-$v.exe"; ls; exit 1; }
+          ls "ext4-winfsp-setup-$v.exe" || { echo "::error::the CI artifact is not ext4-winfsp-setup-$v.exe"; ls; exit 1; }
 
       - name: Attach the installer to the release
         run: |
           if gh release view "${{ steps.meta.outputs.tag }}" >/dev/null 2>&1; then
-            gh release upload "${{ steps.meta.outputs.tag }}" dist/ext4win-setup-* --clobber
+            gh release upload "${{ steps.meta.outputs.tag }}" dist/ext4-winfsp-setup-* --clobber
           else
-            gh release create "${{ steps.meta.outputs.tag }}" --generate-notes --verify-tag dist/ext4win-setup-*
+            gh release create "${{ steps.meta.outputs.tag }}" --generate-notes --verify-tag dist/ext4-winfsp-setup-*
           fi

@@ -1,4 +1,4 @@
-; Inno Setup script for ext4win.  Build with installer\build.ps1, which
+; Inno Setup script for ext4-winfsp.  Build with installer\build.ps1, which
 ; downloads and verifies the pinned WinFsp MSI and passes the version in.
 
 #ifndef AppVersion
@@ -8,39 +8,39 @@
   #define WinFspMsi "winfsp.msi"
 #endif
 
-#define ServiceName "ext4win-broker"
+#define ServiceName "ext4-winfsp-broker"
 
 [Setup]
 AppId={{959398E5-109A-4EB2-8B12-0156EAA73FAB}
-AppName=ext4win
+AppName=ext4-winfsp
 AppVersion={#AppVersion}
 AppPublisher=WentTheFox
 AppPublisherURL=https://github.com/WentTheFox/ext4-winfsp
 AppSupportURL=https://github.com/WentTheFox/ext4-winfsp/issues
-DefaultDirName={autopf}\ext4win
-DefaultGroupName=ext4win
+DefaultDirName={autopf}\ext4-winfsp
+DefaultGroupName=ext4-winfsp
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 LicenseFile=..\LICENSE
 OutputDir=..\dist
-OutputBaseFilename=ext4win-setup-{#AppVersion}
+OutputBaseFilename=ext4-winfsp-setup-{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
-UninstallDisplayIcon={app}\ext4win.exe
+UninstallDisplayIcon={app}\ext4-winfsp.exe
 CloseApplications=no
 
 [Files]
-Source: "..\target\release\ext4win.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\ext4win-broker.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\ext4win-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
-; ext4win delay-loads this and WinFsp's bin dir is not on PATH, so the DLL
-; must sit next to ext4win.exe or no mount can start.
+Source: "..\target\release\ext4-winfsp.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\ext4-winfsp-broker.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\ext4-winfsp-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+; ext4-winfsp delay-loads this and WinFsp's bin dir is not on PATH, so the DLL
+; must sit next to ext4-winfsp.exe or no mount can start.
 Source: "..\target\release\winfsp-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\crates\ext4win-tray\ext4win.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\crates\ext4-winfsp-tray\ext4-winfsp.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\NOTICE"; DestDir: "{app}"; DestName: "NOTICE.txt"; Flags: ignoreversion
 Source: "{#WinFspMsi}"; DestDir: "{tmp}"; DestName: "winfsp.msi"; Flags: deleteafterinstall; Check: NeedsWinFsp
@@ -49,10 +49,10 @@ Source: "{#WinFspMsi}"; DestDir: "{tmp}"; DestName: "winfsp.msi"; Flags: deletea
 ; The tray is a per-user app: start it from here once, then tick its own
 ; "Start tray at logon" menu item.  The installer must not launch it (it runs
 ; elevated, and a mount must belong to the interactive user's session).
-Name: "{group}\ext4win tray"; Filename: "{app}\ext4win-tray.exe"; IconFilename: "{app}\ext4win.ico"; Comment: "Mount ext4 volumes from the system tray and restore them at logon"
+Name: "{group}\ext4-winfsp tray"; Filename: "{app}\ext4-winfsp-tray.exe"; IconFilename: "{app}\ext4-winfsp.ico"; Comment: "Mount ext4 volumes from the system tray and restore them at logon"
 
 [Registry]
-; Put ext4win on the machine PATH so "ext4win mount ..." works from any terminal.
+; Put ext4-winfsp on the machine PATH so "ext4-winfsp mount ..." works from any terminal.
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment";   ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}";   Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Code]
@@ -120,6 +120,18 @@ begin
   // The tray holds its own exe open, like the broker service does.  Killing
   // it leaves any mounts it started running (they are separate processes);
   // the next tray start rediscovers them.
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM ext4-winfsp-tray.exe /F', '', SW_HIDE, ewWaitUntilTerminated, code);
+end;
+
+procedure RemoveLegacyPreRename();
+var
+  code: Integer;
+begin
+  // Installs from before the ext4win -> ext4-winfsp rename: the old
+  // uninstaller normally removes these during an upgrade, but clean up
+  // defensively in case the service or tray process was left behind.
+  Sc('stop ext4win-broker');
+  Sc('delete ext4win-broker');
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM ext4win-tray.exe /F', '', SW_HIDE, ewWaitUntilTerminated, code);
 end;
 
@@ -132,6 +144,7 @@ begin
     // Upgrades: the old broker holds its exe open.
     StopAndRemoveService();
     KillTray();
+    RemoveLegacyPreRename();
   end;
   if CurStep = ssPostInstall then
   begin
@@ -143,9 +156,9 @@ begin
         RaiseException('WinFsp could not be installed (msiexec exit code ' + IntToStr(code) + ').');
     end;
     // Automatic start: normal users cannot start a service themselves.
-    if Sc('create {#ServiceName} binPath= "\"' + ExpandConstant('{app}\ext4win-broker.exe') + '\" --service" start= auto DisplayName= "ext4win broker"') <> 0 then
-      RaiseException('Could not register the ext4win-broker service.');
-    Sc('description {#ServiceName} "Opens raw disks for ext4win so that mounting needs no administrator rights"');
+    if Sc('create {#ServiceName} binPath= "\"' + ExpandConstant('{app}\ext4-winfsp-broker.exe') + '\" --service" start= auto DisplayName= "ext4-winfsp broker"') <> 0 then
+      RaiseException('Could not register the ext4-winfsp-broker service.');
+    Sc('description {#ServiceName} "Opens raw disks for ext4-winfsp so that mounting needs no administrator rights"');
     Sc('start {#ServiceName}');
   end;
 end;
@@ -195,7 +208,7 @@ begin
     // SuppressibleMsgBox, not MsgBox: plain MsgBox ignores /SUPPRESSMSGBOXES
     // and would wait forever, invisibly, in a /VERYSILENT uninstall.
     Result := SuppressibleMsgBox('Also uninstall WinFsp?' + #13#10#13#10 +
-      'WinFsp is the driver framework ext4win runs on. Other programs ' +
+      'WinFsp is the driver framework ext4-winfsp runs on. Other programs ' +
       '(for example SSHFS-Win or Cryptomator) may also use it, so it is ' +
       'normally safe to leave installed.',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
@@ -221,8 +234,9 @@ begin
     // Best effort: drop the tray's logon entry for the user running the
     // uninstaller (other users' entries, if any, are theirs to toggle off
     // from the tray before uninstalling, or they point at a missing exe).
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ext4-winfsp-tray');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ext4win-tray');
-    // ext4win is gone first, so WinFsp has no client of ours left to break.
+    // ext4-winfsp is gone first, so WinFsp has no client of ours left to break.
     if RemoveWinFsp then
     begin
       guid := WinFspProductCode();

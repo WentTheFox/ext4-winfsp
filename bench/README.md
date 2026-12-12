@@ -38,7 +38,7 @@ same crate, plus a driver switch, cover the rest:
   splits wall time into listing, opening and reading.
 * `mkfiles OUT.img [FILES]` builds an image of many small files for a mount
   that needs no real disk.
-* `EXT4WIN_STATS=<seconds> ext4win mount ...` prints, on stderr every
+* `EXT4_WINFSP_STATS=<seconds> ext4-winfsp mount ...` prints, on stderr every
   interval, what Windows asked for, what reached the device, how busy it was,
   and the time spent inside each driver handler and waiting for the lock.
 
@@ -48,4 +48,4 @@ before the block cache and 289 s after.  What remains is not the driver: the
 device is 3% busy, the driver spends about 0.25 ms per file, yet each open
 takes about 3 ms as seen from the client, against 0.9 ms on a small cached
 image and 6.6 ms for never-opened files on plain NTFS.  That points at
-Windows (on-access scanning or the I/O stack), not at ext4win.
+Windows (on-access scanning or the I/O stack), not at ext4-winfsp.

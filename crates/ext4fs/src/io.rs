@@ -431,7 +431,7 @@ impl Backend for FileBackend {
     }
 }
 
-/// An in-memory image, used by unit tests and by `ext4win info` on streams.
+/// An in-memory image, used by unit tests and by `ext4-winfsp info` on streams.
 pub struct MemBackend {
     data: Vec<u8>,
     writable: bool,
@@ -752,7 +752,7 @@ mod tests {
 
 /// Counters for what a filesystem asks of its device and what clients ask of
 /// the filesystem.  All fields only ever grow; take two snapshots to get a
-/// rate.  Used by `ext4win mount` when `EXT4WIN_STATS` is set.
+/// rate.  Used by `ext4-winfsp mount` when `EXT4_WINFSP_STATS` is set.
 #[derive(Default)]
 pub struct IoStats {
     pub device_reads: std::sync::atomic::AtomicU64,

@@ -3,7 +3,7 @@
   "packages": {
     ".": {
       "release-type": "simple",
-      "package-name": "ext4win",
+      "package-name": "ext4-winfsp",
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
         {
@@ -28,12 +28,12 @@
         },
         {
           "type": "toml",
-          "path": "crates/ext4win-broker/Cargo.toml",
+          "path": "crates/ext4-winfsp-broker/Cargo.toml",
           "jsonpath": "$.package.version"
         },
         {
           "type": "toml",
-          "path": "crates/ext4win-tray/Cargo.toml",
+          "path": "crates/ext4-winfsp-tray/Cargo.toml",
           "jsonpath": "$.package.version"
         },
         {

@@ -1,7 +1,7 @@
 //! Remembered mounts: what the tray brings back at the next logon.
 //!
 //! Stored as a small human-editable INI file in
-//! `%LOCALAPPDATA%\ext4win\mounts.ini` (the same no-dependencies style as the
+//! `%LOCALAPPDATA%\ext4-winfsp\mounts.ini` (the same no-dependencies style as the
 //! broker's `rw-allowed.txt`).  A disk mount is keyed by the filesystem UUID,
 //! never by disk number alone — disk numbers change when hardware does — but
 //! the last disk/partition seen is kept as a hint for display.  An image
@@ -73,11 +73,11 @@ fn looks_like_uuid_fallback(label: &str) -> bool {
         .is_some_and(|rest| rest.len() == 8 && rest.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-/// `%LOCALAPPDATA%\ext4win\mounts.ini`, if `LOCALAPPDATA` is set.
+/// `%LOCALAPPDATA%\ext4-winfsp\mounts.ini`, if `LOCALAPPDATA` is set.
 pub fn config_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|d| d.join("ext4win").join("mounts.ini"))
+        .map(|d| d.join("ext4-winfsp").join("mounts.ini"))
 }
 
 /// Global tray preferences (the `[settings]` stanza of mounts.ini).
@@ -95,7 +95,30 @@ impl Default for Settings {
     }
 }
 
+/// `%LOCALAPPDATA%\ext4win\mounts.ini`, the pre-rename location.
+fn legacy_config_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|d| d.join("ext4win").join("mounts.ini"))
+}
+
+/// One-time migration from the pre-rename (`ext4win`) config location:
+/// copy (not move) so the old file stays behind as a backup.
+fn migrate_legacy_config() {
+    let (Some(new), Some(old)) = (config_path(), legacy_config_path()) else {
+        return;
+    };
+    if new.exists() || !old.exists() {
+        return;
+    }
+    if let Some(dir) = new.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::copy(&old, &new);
+}
+
 pub fn load() -> Vec<Profile> {
+    migrate_legacy_config();
     let Some(path) = config_path() else {
         return Vec::new();
     };
@@ -106,6 +129,7 @@ pub fn load() -> Vec<Profile> {
 }
 
 pub fn load_settings() -> Settings {
+    migrate_legacy_config();
     let Some(path) = config_path() else {
         return Settings::default();
     };
@@ -254,7 +278,7 @@ pub fn parse_settings(text: &str) -> Settings {
 
 pub fn serialize(profiles: &[Profile], settings: &Settings) -> String {
     let mut out = String::from(
-        "# Remembered ext4win mounts.  The tray rewrites this file; hand edits\n\
+        "# Remembered ext4-winfsp mounts.  The tray rewrites this file; hand edits\n\
          # are picked up at the next tray start.  Disk mounts are found again\n\
          # by filesystem UUID, so the disk/partition numbers may go stale.\n",
     );
@@ -299,7 +323,7 @@ pub fn serialize(profiles: &[Profile], settings: &Settings) -> String {
 pub fn data_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .map(|d| d.join("ext4win"))
+        .map(|d| d.join("ext4-winfsp"))
 }
 
 pub fn log_path() -> Option<PathBuf> {

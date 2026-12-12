@@ -1,6 +1,6 @@
 [package]
-name = "ext4win-tray"
-description = "Tray UI and automatic mount at logon for ext4win"
+name = "ext4-winfsp-tray"
+description = "Tray UI and automatic mount at logon for ext4-winfsp"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "ext4win-tray"
+name = "ext4-winfsp-tray"
 path = "src/main.rs"
 
 [dev-dependencies]

@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "ext4win"
+name = "ext4-winfsp"
 path = "src/main.rs"
 
 [dependencies]

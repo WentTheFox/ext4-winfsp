@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.0.0" type="win32" name="WentTheFox.ext4win-tray"/>
+  <assemblyIdentity version="0.1.0.0" type="win32" name="WentTheFox.ext4-winfsp-tray"/>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
@@ -39,7 +39,7 @@ fn main() {
         return;
     }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    let path = out.join("ext4win-tray.manifest");
+    let path = out.join("ext4-winfsp-tray.manifest");
     std::fs::write(&path, MANIFEST).expect("write manifest");
     println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", path.display());

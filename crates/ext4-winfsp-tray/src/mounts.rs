@@ -1,4 +1,4 @@
-//! Running `ext4win mount` as a hidden child, and reading its mind.
+//! Running `ext4-winfsp mount` as a hidden child, and reading its mind.
 //!
 //! A mount is a console process that prints `mounted ... on X:` once WinFsp
 //! accepted it, then says nothing until it unmounts.  The tray spawns it with
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 // ---- pure helpers (unit tested) ----------------------------------------------
 
 /// Quote one command-line argument the way `CreateProcessW` consumers
-/// (the CRT startup of `ext4win.exe`) expect.
+/// (the CRT startup of `ext4-winfsp.exe`) expect.
 pub fn quote_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.bytes().any(|b| b == b' ' || b == b'"') {
         return arg.to_string();
@@ -44,7 +44,7 @@ pub fn quote_arg(arg: &str) -> String {
 /// and C:.  A:/B: are the legacy floppy letters (Windows does not offer them
 /// for volumes, and software treats them specially), and C: is Windows'
 /// own system letter — offering it as a mount target is never useful.  The
-/// tray therefore never proposes them (`ext4win mount` on the command line
+/// tray therefore never proposes them (`ext4-winfsp mount` on the command line
 /// still accepts any letter if asked explicitly).
 pub fn free_letters(mask: u32) -> Vec<char> {
     ('D'..='Z')
@@ -107,7 +107,7 @@ pub fn tail_summary(output: &str) -> String {
 
 // ---- process handling --------------------------------------------------------
 
-/// A spawned `ext4win` child plus the raw handles the tray keeps.
+/// A spawned `ext4-winfsp` child plus the raw handles the tray keeps.
 pub struct Spawned {
     pub pid: u32,
     /// Process handle (`HANDLE` as `usize`, so it can cross threads).
@@ -219,7 +219,7 @@ fn spawn(
     ))
 }
 
-/// Spawn `ext4win mount ...` with a pipe for its output (stdout+stderr on the
+/// Spawn `ext4-winfsp mount ...` with a pipe for its output (stdout+stderr on the
 /// same handle).  The caller owns `pipe_read` and the process handle.
 #[cfg(windows)]
 pub fn spawn_mount(exe: &std::path::Path, args: &[String]) -> Result<Spawned, String> {
@@ -258,7 +258,7 @@ pub fn spawn_mount(exe: &std::path::Path, args: &[String]) -> Result<Spawned, St
     }
 }
 
-/// Spawn `ext4win unmount <pid>` detached, output to NUL, and forget it.
+/// Spawn `ext4-winfsp unmount <pid>` detached, output to NUL, and forget it.
 #[cfg(windows)]
 pub fn spawn_detached(exe: &std::path::Path, args: &[String]) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
@@ -320,8 +320,8 @@ pub fn exit_code(handle: usize) -> Option<u32> {
     (ok != 0).then_some(code)
 }
 
-/// Pids of running `ext4win.exe` mounts (identified by their stop event),
-/// mirroring `ext4win unmount` with no argument.
+/// Pids of running `ext4-winfsp.exe` mounts (identified by their stop event),
+/// mirroring `ext4-winfsp unmount` with no argument.
 #[cfg(windows)]
 pub fn running_mount_pids() -> Vec<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -342,8 +342,8 @@ pub fn running_mount_pids() -> Vec<u32> {
     while ok != 0 {
         let exe = String::from_utf16_lossy(&entry.szExeFile);
         let exe = exe.trim_end_matches('\0');
-        if exe.eq_ignore_ascii_case("ext4win.exe") {
-            let name = wide(&format!("Local\\ext4win-stop-{}", entry.th32ProcessID));
+        if exe.eq_ignore_ascii_case("ext4-winfsp.exe") {
+            let name = wide(&format!("Local\\ext4-winfsp-stop-{}", entry.th32ProcessID));
             let event: HANDLE = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
             if !event.is_null() {
                 unsafe { CloseHandle(event) };
@@ -366,27 +366,27 @@ pub fn current_exe_path() -> PathBuf {
     let len =
         unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) };
     if len == 0 {
-        return PathBuf::from("ext4win-tray.exe");
+        return PathBuf::from("ext4-winfsp-tray.exe");
     }
     buf.truncate(len as usize);
     PathBuf::from(String::from_utf16_lossy(&buf))
 }
 
-/// This executable's directory (`ext4win.exe` sits next to the tray in the
+/// This executable's directory (`ext4-winfsp.exe` sits next to the tray in the
 /// installer layout; fall back to the bare name so `PATH` is searched).
 #[cfg(windows)]
-pub fn ext4win_path() -> PathBuf {
+pub fn ext4_winfsp_path() -> PathBuf {
     let me = current_exe_path();
     match me.parent() {
         Some(dir) => {
-            let candidate = dir.join("ext4win.exe");
+            let candidate = dir.join("ext4-winfsp.exe");
             if candidate.exists() {
                 candidate
             } else {
-                PathBuf::from("ext4win.exe")
+                PathBuf::from("ext4-winfsp.exe")
             }
         }
-        None => PathBuf::from("ext4win.exe"),
+        None => PathBuf::from("ext4-winfsp.exe"),
     }
 }
 
@@ -417,10 +417,10 @@ mod tests {
         assert!(free_letters(u32::MAX).is_empty());
     }
 
-    /// End to end with the real `ext4win`: spawn a mount the tray way
+    /// End to end with the real `ext4-winfsp`: spawn a mount the tray way
     /// (hidden, output on a pipe), see its `mounted` line, see the drive,
     /// then unmount it detached and see the pipe reach EOF.  Skips itself
-    /// when the generated test image or a built `ext4win.exe` is absent,
+    /// when the generated test image or a built `ext4-winfsp.exe` is absent,
     /// like the image tests in `ext4fs`.
     #[cfg(windows)]
     #[test]
@@ -436,7 +436,7 @@ mod tests {
         }
         let exe = ["debug", "release"]
             .iter()
-            .map(|p| root.join("target").join(p).join("ext4win.exe"))
+            .map(|p| root.join("target").join(p).join("ext4-winfsp.exe"))
             .find(|p| p.exists());
         let Some(exe) = exe else {
             return;
@@ -467,7 +467,7 @@ mod tests {
                 format!("{letter}:"),
             ],
         )
-        .expect("spawn ext4win mount");
+        .expect("spawn ext4-winfsp mount");
         let pid = spawned.pid;
         let (tx, rx) = mpsc::channel::<String>();
         let pipe = spawned.pipe_read;
@@ -520,7 +520,7 @@ mod tests {
     #[test]
     fn trust_failures_are_recognised() {
         let out = "Error: broker refused: read/write is not enabled for volume \
-            01234567-89ab-cdef-0123-456789abcdef; run `ext4win-broker trust \
+            01234567-89ab-cdef-0123-456789abcdef; run `ext4-winfsp-broker trust \
             01234567-89ab-cdef-0123-456789abcdef` as administrator\n";
         assert_eq!(
             classify_failure(out),

@@ -25,6 +25,9 @@ def rewrite(html: str) -> str:
         if url.startswith(("http://", "https://", "#", "mailto:", "data:")):
             return m.group(0)
         url = url[2:] if url.startswith("./") else url
+        # Served by the site itself, not by the repository: leave alone.
+        if url == "favicon.ico" or url.startswith("assets/"):
+            return m.group(0)
         base = REPO + "/blob/main/" if attr == "href" else RAW + "/"
         return f'{attr}="{base}{url}"'
 
@@ -40,7 +43,7 @@ def main() -> int:
             "--from", "gfm",
             "--to", "html5",
             "--template", "docs/page-template.html",
-            "--metadata", "title=ext4win — read/write ext4 on Windows",
+            "--metadata", "title=ext4-winfsp — read/write ext4 on Windows",
             "--output", str(SITE / "index.html"),
         ],
         cwd=ROOT,

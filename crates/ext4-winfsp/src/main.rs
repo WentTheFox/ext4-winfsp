@@ -1,4 +1,4 @@
-//! `ext4win`: mount ext4 filesystems on Windows.
+//! `ext4-winfsp`: mount ext4 filesystems on Windows.
 
 mod acl;
 mod control;
@@ -20,7 +20,7 @@ use crate::driver::Driver;
 
 #[derive(Parser)]
 #[command(
-    name = "ext4win",
+    name = "ext4-winfsp",
     version,
     about = "Mount ext2/3/4 filesystems on Windows"
 )]
@@ -97,7 +97,7 @@ enum Command {
     },
     /// Stop a mounted filesystem cleanly (flushes and marks it clean).
     Unmount {
-        /// Process id printed by `ext4win mount`; omit if only one is running.
+        /// Process id printed by `ext4-winfsp mount`; omit if only one is running.
         pid: Option<u32>,
     },
 }
@@ -107,7 +107,7 @@ struct SourceArgs {
     /// Path to an ext4 image file.
     image: Option<PathBuf>,
 
-    /// Physical disk number (as shown by `ext4win list`).
+    /// Physical disk number (as shown by `ext4-winfsp list`).
     #[arg(long, value_name = "N")]
     disk: Option<u32>,
 
@@ -115,7 +115,7 @@ struct SourceArgs {
     #[arg(long, value_name = "P")]
     partition: Option<u32>,
 
-    /// Get the raw disk handle from the privileged `ext4win-broker` instead of
+    /// Get the raw disk handle from the privileged `ext4-winfsp-broker` instead of
     /// opening it directly, so no administrator rights are needed here.
     #[arg(long, requires = "disk")]
     broker: bool,
@@ -278,8 +278,8 @@ fn broker_open(disk: u32, partition: u32, write: bool) -> Result<(std::fs::File,
     let mut pipe = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(r"\\.\pipe\ext4win-broker")
-        .context("cannot reach ext4win-broker (is it running?)")?;
+        .open(r"\\.\pipe\ext4-winfsp-broker")
+        .context("cannot reach ext4-winfsp-broker (is it running?)")?;
     let mode = if write { "rw" } else { "ro" };
     pipe.write_all(format!("OPEN {disk} {partition} {mode}\n").as_bytes())?;
     // Read up to the newline.  The broker disconnects its end after replying,
@@ -545,9 +545,9 @@ fn cmd_mount(
 ) -> Result<()> {
     ensure_winfsp_dll()?;
     let (mut backend, fallback_label) = source.open(!read_only)?;
-    // EXT4WIN_STATS=<seconds> prints what Windows asks for and what reaches the
+    // EXT4_WINFSP_STATS=<seconds> prints what Windows asks for and what reaches the
     // device every that many seconds, to find out why a workload is slow.
-    let stats = std::env::var("EXT4WIN_STATS")
+    let stats = std::env::var("EXT4_WINFSP_STATS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|s| *s > 0)
@@ -677,7 +677,7 @@ fn cmd_mount(
     let stop = stop_signals();
     let pid = std::process::id();
     println!(
-        "mounted {}{} on {mountpoint} (pid {pid}{}; Ctrl+C or `ext4win unmount {pid}` to stop)",
+        "mounted {}{} on {mountpoint} (pid {pid}{}; Ctrl+C or `ext4-winfsp unmount {pid}` to stop)",
         source.describe(),
         if read_only { " (read-only)" } else { "" },
         if journaling { ", journaling" } else { "" }
@@ -693,7 +693,7 @@ fn cmd_mount(
     Ok(())
 }
 
-/// Signals that a mount should stop: Ctrl+C, or `ext4win unmount <pid>`.
+/// Signals that a mount should stop: Ctrl+C, or `ext4-winfsp unmount <pid>`.
 ///
 /// The WinFsp dispatcher runs on its own threads and `start` returns
 /// immediately, so the mount process must block on something.  Both paths
@@ -744,7 +744,7 @@ fn stop_signals() -> std::sync::mpsc::Receiver<()> {
 }
 
 fn stop_event_name(pid: u32) -> String {
-    format!("Local\\ext4win-stop-{pid}")
+    format!("Local\\ext4-winfsp-stop-{pid}")
 }
 
 fn wide_name(name: &str) -> Vec<u16> {
@@ -758,7 +758,7 @@ fn create_stop_event() -> Option<windows_sys::Win32::Foundation::HANDLE> {
     (!handle.is_null()).then_some(handle)
 }
 
-/// `ext4win link EXISTING NEW`: try each running mount until one owns the paths.
+/// `ext4-winfsp link EXISTING NEW`: try each running mount until one owns the paths.
 fn cmd_link(existing: &Path, new: &Path) -> Result<()> {
     // Not `canonicalize`: it asks the volume for its final path, which a
     // WinFsp volume cannot answer.  The mount checks that the files exist.
@@ -768,7 +768,7 @@ fn cmd_link(existing: &Path, new: &Path) -> Result<()> {
 
     let mounts = running_mounts();
     if mounts.is_empty() {
-        bail!("no mounted ext4win process found");
+        bail!("no mounted ext4-winfsp process found");
     }
     let mut last = None;
     for pid in mounts {
@@ -797,7 +797,7 @@ fn cmd_unmount(pid: Option<u32>) -> Result<()> {
     let pid = match pid {
         Some(pid) => pid,
         None => match running_mounts().as_slice() {
-            [] => bail!("no mounted ext4win process found"),
+            [] => bail!("no mounted ext4-winfsp process found"),
             [pid] => *pid,
             pids => bail!("several mounts are running ({pids:?}); pass one of the pids"),
         },
@@ -806,7 +806,7 @@ fn cmd_unmount(pid: Option<u32>) -> Result<()> {
     let name = wide_name(&stop_event_name(pid));
     let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
     if event.is_null() {
-        bail!("no mounted ext4win process with pid {pid}");
+        bail!("no mounted ext4-winfsp process with pid {pid}");
     }
     unsafe {
         SetEvent(event);
@@ -824,7 +824,7 @@ fn cmd_unmount(pid: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-/// Pids of running `ext4win.exe` processes that have a stop event.
+/// Pids of running `ext4-winfsp.exe` processes that have a stop event.
 ///
 /// The event name is derived from the pid and exists only while that process
 /// has a mounted filesystem, which keeps this from picking up short-lived
@@ -850,7 +850,7 @@ fn running_mounts() -> Vec<u32> {
     while ok != 0 {
         let exe = String::from_utf16_lossy(&entry.szExeFile);
         let exe = exe.trim_end_matches('\0');
-        if exe.eq_ignore_ascii_case("ext4win.exe") && entry.th32ProcessID != std::process::id() {
+        if exe.eq_ignore_ascii_case("ext4-winfsp.exe") && entry.th32ProcessID != std::process::id() {
             let name = wide_name(&stop_event_name(entry.th32ProcessID));
             let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
             if !event.is_null() {
@@ -895,7 +895,7 @@ fn ensure_winfsp_dll() -> Result<()> {
             }
         }
     }
-    bail!("cannot load winfsp-x64.dll; install WinFsp or put the DLL next to ext4win.exe");
+    bail!("cannot load winfsp-x64.dll; install WinFsp or put the DLL next to ext4-winfsp.exe");
 }
 
 /// One `REG_SZ` value under HKLM, for locating the WinFsp install dir.
@@ -988,7 +988,7 @@ fn drive_letter(mountpoint: &str) -> Option<char> {
 fn drive_icon_path(letter: char) -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| {
         PathBuf::from(d)
-            .join("ext4win")
+            .join("ext4-winfsp")
             .join(format!("drive-{letter}.ico"))
     })
 }

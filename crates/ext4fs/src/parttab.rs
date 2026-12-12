@@ -1,6 +1,6 @@
 //! Minimal MBR/GPT partition table parser.
 //!
-//! `ext4win list` only needs the byte ranges of partitions to probe for an ext4
+//! `ext4-winfsp list` only needs the byte ranges of partitions to probe for an ext4
 //! superblock, so this deliberately does not go through the Windows storage
 //! ioctls: it reads the same on-disk structures Linux would.
 

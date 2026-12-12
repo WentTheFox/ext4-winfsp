@@ -1,4 +1,4 @@
-//! `ext4win-broker`: the only privileged piece of ext4win.
+//! `ext4-winfsp-broker`: the only privileged piece of ext4-winfsp.
 //!
 //! Opening a raw disk needs administrator rights, but mounting must happen in
 //! the user's own session or the drive letter never shows up in their
@@ -43,15 +43,15 @@
 //!    BitLocker, a swap partition) is refused: the broker is not a general
 //!    raw-disk opener.
 //! 5. Read/write is granted only for volumes whose UUID is in
-//!    `%ProgramData%\ext4win\rw-allowed.txt`, a file only administrators can
-//!    change (`ext4win-broker trust <uuid>`).  Read-only is open to all.
+//!    `%ProgramData%\ext4-winfsp\rw-allowed.txt`, a file only administrators can
+//!    change (`ext4-winfsp-broker trust <uuid>`).  Read-only is open to all.
 //!
 //! Every decision is written to the Windows Application event log under the
-//! source `ext4win-broker`.
+//! source `ext4-winfsp-broker`.
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("ext4win-broker only runs on Windows");
+    eprintln!("ext4-winfsp-broker only runs on Windows");
 }
 
 #[cfg(windows)]
@@ -62,27 +62,27 @@ fn main() {
         // runs in the foreground (handy for debugging from an elevated shell).
         Some("--service") => {
             if let Err(e) = win::run_as_service() {
-                eprintln!("ext4win-broker: {e}");
+                eprintln!("ext4-winfsp-broker: {e}");
                 std::process::exit(1);
             }
         }
         Some("trust") | Some("untrust") | Some("trusted") => {
             if let Err(e) = win::trust_command(&args) {
-                eprintln!("ext4win-broker: {e}");
+                eprintln!("ext4-winfsp-broker: {e}");
                 std::process::exit(1);
             }
         }
         Some("--help") | Some("-h") => {
             println!(
-                "ext4win-broker [--service]\n\
-                 ext4win-broker trust <uuid>     allow read/write mounts of this volume (run as administrator)\n\
-                 ext4win-broker untrust <uuid>\n\
-                 ext4win-broker trusted          list the allowed volumes"
+                "ext4-winfsp-broker [--service]\n\
+                 ext4-winfsp-broker trust <uuid>     allow read/write mounts of this volume (run as administrator)\n\
+                 ext4-winfsp-broker untrust <uuid>\n\
+                 ext4-winfsp-broker trusted          list the allowed volumes"
             );
         }
         _ => {
             if let Err(e) = win::run() {
-                eprintln!("ext4win-broker: {e}");
+                eprintln!("ext4-winfsp-broker: {e}");
                 std::process::exit(1);
             }
         }
@@ -290,7 +290,7 @@ mod policy {
         };
         if req.write && !allowed.contains(&ext.uuid) {
             return Err(format!(
-                "read/write is not enabled for volume {}; run `ext4win-broker trust {}` as administrator",
+                "read/write is not enabled for volume {}; run `ext4-winfsp-broker trust {}` as administrator",
                 format_uuid(&ext.uuid),
                 format_uuid(&ext.uuid)
             ));
@@ -530,8 +530,8 @@ mod win {
 
     use super::policy::{self, ExtInfo, Request};
 
-    const SERVICE_NAME: &str = "ext4win-broker";
-    const EVENT_SOURCE: &str = "ext4win-broker";
+    const SERVICE_NAME: &str = "ext4-winfsp-broker";
+    const EVENT_SOURCE: &str = "ext4-winfsp-broker";
     static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
     fn set_state(state: u32, accepts: u32) {
@@ -600,7 +600,7 @@ mod win {
         Ok(())
     }
 
-    const PIPE_NAME: &str = r"\\.\pipe\ext4win-broker";
+    const PIPE_NAME: &str = r"\\.\pipe\ext4-winfsp-broker";
     const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D_1080;
     /// A client that has not sent its request in this long is dropped, so one
     /// stalled connection cannot hold the broker up.
@@ -682,7 +682,7 @@ mod win {
     /// Write to the Application log (event id 1 prints the string verbatim) and
     /// to stderr for a foreground run.
     pub fn log(level: Level, message: &str) {
-        eprintln!("ext4win-broker: {message}");
+        eprintln!("ext4-winfsp-broker: {message}");
         let source = wide(EVENT_SOURCE);
         // SAFETY: valid NUL-terminated source name.
         let h = unsafe { RegisterEventSourceW(null(), source.as_ptr()) };
@@ -706,6 +706,12 @@ mod win {
     // ---- configuration -----------------------------------------------------
 
     fn config_dir() -> std::path::PathBuf {
+        let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+        std::path::Path::new(&base).join("ext4-winfsp")
+    }
+
+    /// `%ProgramData%\ext4win`, the pre-rename location of the trust list.
+    fn legacy_config_dir() -> std::path::PathBuf {
         let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
         std::path::Path::new(&base).join("ext4win")
     }
@@ -758,11 +764,16 @@ mod win {
         unsafe { CreateDirectoryW(d.as_ptr(), null()) };
         lock_down(&dir)?;
         let list = allow_list_path();
+        // Pre-rename trust list: carry the trusted UUIDs over.
+        let legacy = legacy_config_dir().join("rw-allowed.txt");
+        if !list.exists() && legacy.exists() {
+            let _ = std::fs::copy(&legacy, &list);
+        }
         if !list.exists() {
             std::fs::write(
                 &list,
                 "# Volumes (by filesystem UUID) that may be mounted read/write.\n\
-                 # Add one with:  ext4win-broker trust <uuid>   (as administrator)\n",
+                 # Add one with:  ext4-winfsp-broker trust <uuid>   (as administrator)\n",
             )?;
         }
         lock_down(&list)

@@ -51,13 +51,13 @@ pub fn list_volumes() -> Result<Vec<DetectedVolume>, String> {
     let mut pipe = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(r"\\.\pipe\ext4win-broker")
-        .map_err(|e| format!("cannot reach ext4win-broker ({e}); is it installed and running?"))?;
+        .open(r"\\.\pipe\ext4-winfsp-broker")
+        .map_err(|e| format!("cannot reach ext4-winfsp-broker ({e}); is it installed and running?"))?;
     pipe.write_all(b"LIST\n")
-        .map_err(|e| format!("cannot ask ext4win-broker: {e}"))?;
+        .map_err(|e| format!("cannot ask ext4-winfsp-broker: {e}"))?;
     // The broker hangs up after its reply, and a read after that reports
     // ERROR_PIPE_NOT_CONNECTED (233) / ERROR_BROKEN_PIPE (109) instead of
-    // end-of-file, exactly as in `ext4win`'s broker client.
+    // end-of-file, exactly as in `ext4-winfsp`'s broker client.
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -86,7 +86,7 @@ pub fn list_volumes() -> Result<Vec<DetectedVolume>, String> {
 pub fn parse_list_reply(text: &str) -> Result<Vec<DetectedVolume>, String> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let Some(first) = lines.next() else {
-        return Err("empty reply from ext4win-broker".into());
+        return Err("empty reply from ext4-winfsp-broker".into());
     };
     let first = first.trim();
     if let Some(message) = first.strip_prefix("ERR ") {

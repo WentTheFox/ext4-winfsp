@@ -1,7 +1,7 @@
 //! A private pipe into a running mount, for what WinFsp has no request for.
 //!
 //! Windows has no way to ask a filesystem driver for a hard link through
-//! WinFsp (there is no such request), so `ext4win link` asks the mount
+//! WinFsp (there is no such request), so `ext4-winfsp link` asks the mount
 //! process directly.  The pipe is named after the process id and only the
 //! account that runs the mount may open it.
 //!
@@ -18,7 +18,7 @@ use ext4fs::Fs;
 use crate::map;
 
 pub fn pipe_path(pid: u32) -> String {
-    format!(r"\\.\pipe\ext4win-link-{pid}")
+    format!(r"\\.\pipe\ext4-winfsp-link-{pid}")
 }
 
 /// Normalise a path for comparing: no `\\?\` prefix, lower case, no trailing
@@ -129,7 +129,7 @@ pub fn serve(fs: Weak<Mutex<Fs>>, root: String) -> Result<()> {
     let descriptor_addr = descriptor as usize;
 
     std::thread::Builder::new()
-        .name("ext4win-control".into())
+        .name("ext4-winfsp-control".into())
         .spawn(move || {
             let attributes = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,

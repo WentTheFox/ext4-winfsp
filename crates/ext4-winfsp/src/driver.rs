@@ -533,7 +533,7 @@ impl Driver {
         std::sync::Arc::downgrade(&self.fs)
     }
 
-    /// Count client requests into `stats` (see `EXT4WIN_STATS`).
+    /// Count client requests into `stats` (see `EXT4_WINFSP_STATS`).
     pub fn with_stats(mut self, stats: std::sync::Arc<ext4fs::IoStats>) -> Self {
         self.stats = Some(stats);
         self
@@ -1429,7 +1429,7 @@ mod tests {
         let Some((_dir, driver)) = driver_on_copy() else {
             return;
         };
-        create(&driver, "\\ext4win-test", FILE_DIRECTORY_FILE, 0)
+        create(&driver, "\\ext4-winfsp-test", FILE_DIRECTORY_FILE, 0)
             .expect("create directory at root");
     }
 

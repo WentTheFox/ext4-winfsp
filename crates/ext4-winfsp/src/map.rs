@@ -808,10 +808,10 @@ mod tests {
 
     #[test]
     fn path_components_roundtrip() {
-        let p = U16CString::from_str("\\ext4win-test").unwrap();
+        let p = U16CString::from_str("\\ext4-winfsp-test").unwrap();
         assert_eq!(
             path_to_components(p.as_ucstr()),
-            vec![b"ext4win-test".to_vec()]
+            vec![b"ext4-winfsp-test".to_vec()]
         );
         let nested = U16CString::from_str("\\a\\bc\\d e").unwrap();
         assert_eq!(

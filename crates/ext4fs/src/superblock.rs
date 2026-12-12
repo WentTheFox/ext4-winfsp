@@ -1,5 +1,5 @@
 //! Reading the ext4 superblock directly from the backend, before libext2fs is
-//! involved.  This is what `ext4win info` and `ext4win list` use, and what the
+//! involved.  This is what `ext4-winfsp info` and `ext4-winfsp list` use, and what the
 //! mount-time safety gate is based on.
 
 use crate::error::{Error, Result};

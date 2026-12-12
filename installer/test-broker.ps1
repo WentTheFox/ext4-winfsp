@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  End-to-end test of ext4win-broker against a real (virtual) Windows disk.
+  End-to-end test of ext4-winfsp-broker against a real (virtual) Windows disk.
 
 .DESCRIPTION
   Needs an elevated PowerShell and WinFsp.  Creates a 400 MB VHD with two
@@ -25,9 +25,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $Bin = (Resolve-Path $Bin).Path
 $Image = (Resolve-Path $Image).Path
-$ext4win = Join-Path $Bin 'ext4win.exe'
-$broker = Join-Path $Bin 'ext4win-broker.exe'
-$work = Join-Path $env:TEMP "ext4win-broker-test-$PID"
+$ext4Winfsp = Join-Path $Bin 'ext4-winfsp.exe'
+$broker = Join-Path $Bin 'ext4-winfsp-broker.exe'
+$work = Join-Path $env:TEMP "ext4-winfsp-broker-test-$PID"
 $vhd = Join-Path $work 'disk.vhd'
 $script:failures = 0
 
@@ -54,7 +54,7 @@ function Run($exe, $argList) {
 # Speak the broker protocol directly, returning the whole reply (LIST is
 # multi-line; the broker hangs up after it, so ReadToEnd terminates).
 function AskAll($line) {
-    $pipe = New-Object IO.Pipes.NamedPipeClientStream '.', 'ext4win-broker', 'InOut'
+    $pipe = New-Object IO.Pipes.NamedPipeClientStream '.', 'ext4-winfsp-broker', 'InOut'
     $pipe.Connect(5000)
     $bytes = [Text.Encoding]::ASCII.GetBytes("$line`n")
     $pipe.Write($bytes, 0, $bytes.Length); $pipe.Flush()
@@ -64,7 +64,7 @@ function AskAll($line) {
     $reply
 }
 function Ask($line) {
-    $pipe = New-Object IO.Pipes.NamedPipeClientStream '.', 'ext4win-broker', 'InOut'
+    $pipe = New-Object IO.Pipes.NamedPipeClientStream '.', 'ext4-winfsp-broker', 'InOut'
     $pipe.Connect(5000)
     $bytes = [Text.Encoding]::ASCII.GetBytes("$line`n")
     $pipe.Write($bytes, 0, $bytes.Length); $pipe.Flush()
@@ -125,8 +125,8 @@ public static class RawDev {
     $env:ProgramData = Join-Path $work 'ProgramData'   # keep the trust list out of the real one
     New-Item -ItemType Directory -Force $env:ProgramData | Out-Null
     $brokerProc = Start-Process $broker -PassThru -WindowStyle Hidden
-    foreach ($i in 1..50) { if (Test-Path '\\.\pipe\ext4win-broker') { break }; Start-Sleep -Milliseconds 100 }
-    Assert (Test-Path '\\.\pipe\ext4win-broker') 'the broker is listening'
+    foreach ($i in 1..50) { if (Test-Path '\\.\pipe\ext4-winfsp-broker') { break }; Start-Sleep -Milliseconds 100 }
+    Assert (Test-Path '\\.\pipe\ext4-winfsp-broker') 'the broker is listening'
 
     Write-Host '--- refusals'
     $r = Ask "OPEN $n $p2 ro"
@@ -186,15 +186,15 @@ public static class RawDev {
     Assert (-not $wrote) 'a read-only handle cannot write'
 
     Write-Host '--- a mount through the broker'
-    $info = Run $ext4win @('info', '--disk', $n, '--partition', $p1, '--broker')
-    Assert ($info.code -eq 0 -and $info.text -match 'block size:\s+4096') 'ext4win info reads the volume through the broker'
+    $info = Run $ext4Winfsp @('info', '--disk', $n, '--partition', $p1, '--broker')
+    Assert ($info.code -eq 0 -and $info.text -match 'block size:\s+4096') 'ext4-winfsp info reads the volume through the broker'
 
     Write-Host '--- read/write needs trust'
     $t = Run $broker @('trust', $uuid)
     Assert ($t.code -eq 0) "trust $uuid"
     $list = Run $broker @('trusted')
     Assert ($list.text -match $uuid) 'the volume is listed as trusted'
-    $acl = (Get-Acl (Join-Path $env:ProgramData 'ext4win\rw-allowed.txt')).Access | Where-Object { $_.FileSystemRights -match 'Write|Modify|FullControl' } | ForEach-Object { $_.IdentityReference.Value }
+    $acl = (Get-Acl (Join-Path $env:ProgramData 'ext4-winfsp\rw-allowed.txt')).Access | Where-Object { $_.FileSystemRights -match 'Write|Modify|FullControl' } | ForEach-Object { $_.IdentityReference.Value }
     Assert (-not ($acl | Where-Object { $_ -match 'Users|Everyone|Authenticated' })) "only administrators can change the trust list ($($acl -join ', '))"
     $r = Ask "OPEN $n $p1 rw"
     Assert ($r -match '^OK ') "read/write is granted once trusted ($r)"
@@ -202,23 +202,23 @@ public static class RawDev {
     Assert ($r -match "(?m)^VOL $n $p1 \d+ $uuid [0-9a-f-]+ 1(\s|\r?$)") "LIST marks the volume trusted ($r)"
 
     Write-Host '--- a read/write mount: write a file, unmount, read it back'
-    $mp = Start-Process $ext4win -ArgumentList 'mount', '--disk', $n, '--partition', $p1, '--broker', 'T:', '-vv' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $work 'rw-mount.err')
+    $mp = Start-Process $ext4Winfsp -ArgumentList 'mount', '--disk', $n, '--partition', $p1, '--broker', 'T:', '-vv' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $work 'rw-mount.err')
     foreach ($i in 1..30) { if (Test-Path 'T:\') { break }; Start-Sleep -Milliseconds 500 }
     Assert (Test-Path 'T:\') 'the trusted volume mounts read/write through the broker'
     $payload = 'written through the broker ' + [guid]::NewGuid()
     Set-Content -Path 'T:\hello.txt' -Value $payload
     Assert ((Get-Content 'T:\hello.txt' -Raw).Trim() -eq $payload) 'the file reads back inside the same mount'
-    $null = Run $ext4win @('unmount', $mp.Id)
+    $null = Run $ext4Winfsp @('unmount', $mp.Id)
     [void]$mp.WaitForExit(30000)
     Assert $mp.HasExited 'the mount stops cleanly'
     Write-Host ('rw mount log (warnings and errors): ' + ((Get-Content (Join-Path $work 'rw-mount.err') -ErrorAction SilentlyContinue | Where-Object { $_ -match 'WARN|ERROR' }) -join ' || '))
-    $verdict = Run $ext4win @('info', '--disk', $n, '--partition', $p1, '--broker')
+    $verdict = Run $ext4Winfsp @('info', '--disk', $n, '--partition', $p1, '--broker')
     Write-Host ('after the read/write mount: ' + (($verdict.text -split "`n" | Where-Object { $_ -match 'verdict|state|recover|journal|features|errors' }) -join ' | '))
     $null = Run $broker @('untrust', $uuid)
     Assert ((Ask "OPEN $n $p1 rw") -match '^ERR') 'read/write is refused again after untrust'
     Start-Sleep -Seconds 2
     $errFile = Join-Path $work 'remount.err'
-    $mp = Start-Process $ext4win -ArgumentList 'mount', '--disk', $n, '--partition', $p1, '--broker', 'T:', '--ro', '-vv' -PassThru -WindowStyle Hidden -RedirectStandardError $errFile
+    $mp = Start-Process $ext4Winfsp -ArgumentList 'mount', '--disk', $n, '--partition', $p1, '--broker', 'T:', '--ro', '-vv' -PassThru -WindowStyle Hidden -RedirectStandardError $errFile
     foreach ($i in 1..40) { if (Test-Path 'T:\') { break }; Start-Sleep -Milliseconds 500 }
     Assert (Test-Path 'T:\') 'the volume mounts again read-only'
     if (-not (Test-Path 'T:\')) { Write-Host "remount output: $(Get-Content $errFile -Raw)" }
@@ -228,19 +228,19 @@ public static class RawDev {
     $denied = $false
     try { Set-Content -Path 'T:\denied.txt' -Value 'x' -ErrorAction Stop } catch { $denied = $true }
     Assert $denied 'a write to a read-only mount fails'
-    $null = Run $ext4win @('unmount', $mp.Id)
+    $null = Run $ext4Winfsp @('unmount', $mp.Id)
     [void]$mp.WaitForExit(30000)
 
     Write-Host '--- the event log'
     Start-Sleep -Milliseconds 500
-    $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'ext4win-broker' } -MaxEvents 50 -ErrorAction SilentlyContinue)
+    $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'ext4-winfsp-broker' } -MaxEvents 50 -ErrorAction SilentlyContinue)
     Assert ($events.Count -gt 0) "the broker logs to the Application event log ($($events.Count) events)"
     Assert (($events | Where-Object { $_.Message -match 'refused' }).Count -gt 0) 'refusals are logged'
     Assert (($events | Where-Object { $_.Message -match 'granted' }).Count -gt 0) 'grants are logged'
 }
 finally {
     if ($brokerProc -and -not $brokerProc.HasExited) { Stop-Process -Id $brokerProc.Id -Force }
-    Get-Process ext4win -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process ext4-winfsp -ErrorAction SilentlyContinue | Stop-Process -Force
     if (Test-Path $vhd) {
         try { Dismount-DiskImage -ImagePath $vhd -ErrorAction Stop | Out-Null } catch { Write-Host "could not detach the virtual disk: $_" }
     }

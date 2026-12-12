@@ -26,8 +26,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $Bin = (Resolve-Path $Bin).Path
 $Image = (Resolve-Path $Image).Path
-$ext4win = Join-Path $Bin 'ext4win.exe'
-$work = Join-Path $env:TEMP "ext4win-links-test-$PID"
+$ext4Winfsp = Join-Path $Bin 'ext4-winfsp.exe'
+$work = Join-Path $env:TEMP "ext4-winfsp-links-test-$PID"
 $img = Join-Path $work 'links.img'
 $script:failures = 0
 $bs = [string][char]92
@@ -65,7 +65,7 @@ try {
     $out = [IO.File]::Create($img)
     $gz.CopyTo($out); $out.Dispose(); $gz.Dispose(); $in.Dispose()
 
-    $mp = Start-Process $ext4win -ArgumentList 'mount', $img, $d, '-vv' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $work 'mount.err')
+    $mp = Start-Process $ext4Winfsp -ArgumentList 'mount', $img, $d, '-vv' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $work 'mount.err')
     foreach ($i in 1..100) { if (Test-Path "$d$bs") { break }; Start-Sleep -Milliseconds 100 }
     Assert (Test-Path "$d$bs") "the image mounts on $d"
     if (-not (Test-Path "$d$bs")) { Write-Host (Get-Content (Join-Path $work 'mount.err') -Raw); throw 'mount failed' }
@@ -156,17 +156,17 @@ try {
     Assert ((Read-Text (Long $d ('x' + [char]0x13A))) -eq 'look-alike of colon') 'a character that merely shares a low byte with a colon is its own name'
     Assert ((Read-Text (Long $d ('x' + (Esc ':')))) -eq 'real colon') 'the escaped colon is a different name'
 
-    $null = & $ext4win unmount $mp.Id
+    $null = & $ext4Winfsp unmount $mp.Id
     $mp.WaitForExit(15000) | Out-Null
     Assert $mp.HasExited 'the mount stops cleanly'
     $mp = $null
 
     Write-Host '--- the fstab decides where an absolute link goes (after a remount)'
-    $mp = Start-Process $ext4win -ArgumentList 'mount', $img, $d, '--ro', '-vv' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $work 'mount2.err')
+    $mp = Start-Process $ext4Winfsp -ArgumentList 'mount', $img, $d, '--ro', '-vv' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $work 'mount2.err')
     foreach ($i in 1..100) { if (Test-Path "$d$bs") { break }; Start-Sleep -Milliseconds 100 }
     Assert ((Read-Text "$d${bs}abs-plain") -eq 'plain') 'an absolute link to a plain path opens'
     Assert ((Read-Text "$d${bs}abs-bind") -eq 'bind source') 'an absolute link under a bind mount opens the bind source'
-    $null = & $ext4win unmount $mp.Id
+    $null = & $ext4Winfsp unmount $mp.Id
     $mp.WaitForExit(15000) | Out-Null
     $mp = $null
 }

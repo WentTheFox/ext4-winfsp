@@ -237,6 +237,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ext4-winfsp-broker"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "ext4-winfsp-tray"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "ext4bench"
 version = "0.1.0"
 dependencies = [
@@ -254,21 +269,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "ext4win-broker"
-version = "0.1.0"
-dependencies = [
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "ext4win-tray"
-version = "0.1.0"
-dependencies = [
- "tempfile",
  "windows-sys 0.59.0",
 ]
 
