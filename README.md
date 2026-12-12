@@ -29,6 +29,8 @@ installer installs it. To build from source instead, see [Building](#building).
 
 ![Tray menu](https://raw.githubusercontent.com/WentTheFox/ext4-winfsp/main/docs/assets/tray-menu.png)
 
+![Tray menu with a volume mounted](https://raw.githubusercontent.com/WentTheFox/ext4-winfsp/main/docs/assets/tray-mounted-menu.png)
+
 ![Explorer, showing root (L:)](https://raw.githubusercontent.com/WentTheFox/ext4-winfsp/main/docs/assets/explorer-root-drive.png)
 
 ## Status
