@@ -50,7 +50,11 @@ def main() -> int:
         check=True,
     )
     index = SITE / "index.html"
-    index.write_text(rewrite(index.read_text(encoding="utf-8")), encoding="utf-8")
+    html = index.read_text(encoding="utf-8")
+    # The template header already carries the project name as its <h1>;
+    # drop the README's own top-level heading so it is not shown twice.
+    html = re.sub(r'<h1[^>]*>ext4-winfsp</h1>\s*', "", html, count=1)
+    index.write_text(rewrite(html), encoding="utf-8")
     shutil.copytree(ROOT / "docs" / "assets", SITE / "assets", dirs_exist_ok=True)
     shutil.copy2(ROOT / "docs" / "CNAME", SITE / "CNAME")
     shutil.copy2(ROOT / "docs" / "favicon.ico", SITE / "favicon.ico")
