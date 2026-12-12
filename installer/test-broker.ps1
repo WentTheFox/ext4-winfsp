@@ -145,20 +145,22 @@ public static class RawDev {
     Write-Host '--- LIST (what the tray scans)'
     $r = Ask "OPEN $n $p1 ro"
     Assert ($r -match '^OK ') "read-only grant used to learn the UUID ($r)"
-    $null = $r -match '^OK (\d+) (\d+) ([0-9a-f-]{36})$'
+    $null = $r -match '^OK (\d+) (\d+) ([0-9a-f-]{36})(?: ([0-9a-f-]+))?$'
     $uuid = $Matches[3]
     $r = AskAll 'LIST'
     Assert ($r -match '(?m)^OK\r?$') 'LIST starts with OK'
-    Assert ($r -match "(?m)^VOL $n $p1 \d+ $uuid [0-9a-f-]+ 0\r?$") "LIST includes the ext partition, untrusted ($r)"
+    Assert ($r -match "(?m)^VOL $n $p1 \d+ $uuid [0-9a-f-]+ 0(\s|\r?$)") "LIST includes the ext partition, untrusted ($r)"
     Assert ($r -notmatch "(?m)^VOL $n $p2 ") 'LIST excludes the RAW partition'
     Assert ($r -notmatch "(?m)^VOL $sysDisk ") 'LIST excludes the system disk'
 
     Write-Host '--- read-only grant, and what the handle can do'
     $r = Ask "OPEN $n $p1 ro"
-    Assert ($r -match '^OK (\d+) (\d+) ([0-9a-f-]{36})$') "read-only is granted ($r)"
-    $null = $r -match '^OK (\d+) (\d+) ([0-9a-f-]{36})$'
+    Assert ($r -match '^OK (\d+) (\d+) ([0-9a-f-]{36})(?: ([0-9a-f-]+))?$') "read-only is granted ($r)"
+    $null = $r -match '^OK (\d+) (\d+) ([0-9a-f-]{36})(?: ([0-9a-f-]+))?$'
     $handleValue = [int64]$Matches[1]; $length = [int64]$Matches[2]; $uuid = $Matches[3]
     Assert ($length -ge 260MB - 2MB -and $length -le 260MB) "the reply carries the partition length ($length bytes)"
+    # Fourth token: the presented label as hex (ext label, else GPT name).
+    Assert ($Matches[4] -match '^[0-9a-f]+$') "the reply carries the presented label ($($Matches[4]))"
     $sh = New-Object Microsoft.Win32.SafeHandles.SafeFileHandle ([IntPtr]$handleValue), $true
     $fs = New-Object IO.FileStream $sh, 'Read', 4096, $false
     # Raw device handles take sector-aligned offsets and sizes.
