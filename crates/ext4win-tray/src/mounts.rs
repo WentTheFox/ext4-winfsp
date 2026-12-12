@@ -40,9 +40,14 @@ pub fn quote_arg(arg: &str) -> String {
     out
 }
 
-/// Drive letters not present in a `GetLogicalDrives` mask.
+/// Drive letters not present in a `GetLogicalDrives` mask, excluding A:, B:
+/// and C:.  A:/B: are the legacy floppy letters (Windows does not offer them
+/// for volumes, and software treats them specially), and C: is Windows'
+/// own system letter — offering it as a mount target is never useful.  The
+/// tray therefore never proposes them (`ext4win mount` on the command line
+/// still accepts any letter if asked explicitly).
 pub fn free_letters(mask: u32) -> Vec<char> {
-    ('A'..='Z')
+    ('D'..='Z')
         .filter(|c| mask & (1u32 << (*c as u32 - 'A' as u32)) == 0)
         .collect()
 }
@@ -403,8 +408,12 @@ mod tests {
     #[test]
     fn letters() {
         // A and C used.
-        assert_eq!(free_letters(0b101).first(), Some(&'B'));
-        assert!(free_letters(0).len() == 26);
+        assert_eq!(free_letters(0b101).first(), Some(&'D'));
+        // A:, B: and C: are never offered, even when the mask says free.
+        assert!(free_letters(0).len() == 23);
+        assert!(!free_letters(0).contains(&'A'));
+        assert!(!free_letters(0).contains(&'B'));
+        assert!(!free_letters(0).contains(&'C'));
         assert!(free_letters(u32::MAX).is_empty());
     }
 

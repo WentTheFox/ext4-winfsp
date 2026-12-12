@@ -43,6 +43,7 @@ const WM_CHILD_LINE: u32 = WM_APP + 2;
 const WM_CHILD_EXIT: u32 = WM_APP + 3;
 const WM_SCAN_DONE: u32 = WM_APP + 4;
 const WM_SHOW_MENU: u32 = WM_APP + 5;
+const WM_TRUST_DONE: u32 = WM_APP + 6;
 
 const FIRST_MENU_ID: u32 = 41000;
 
@@ -169,10 +170,10 @@ impl Child {
 
 #[derive(Clone)]
 enum MenuAction {
-    MountDetected {
+    /// A discovered volume picked straight from the tray menu; mounts on
+    /// its remembered letter, or the first free letter.
+    MountVolumeFlat {
         volume: DetectedVolume,
-        letter: char,
-        read_only: bool,
     },
     MountImage,
     /// A letter picked in the mount-image cascade (its own popup loop, so
@@ -215,6 +216,19 @@ struct App {
     ext4win: PathBuf,
     /// Last balloon per profile key, to avoid nagging on repeated failures.
     balloon_at: HashMap<String, Instant>,
+    /// A read/write mount waiting for administrator trust approval (the
+    /// elevated `ext4win-broker trust` is running or its rescan is).
+    pending_trust: Option<PendingMount>,
+    /// The elevated trust process has exited successfully; the pending
+    /// mount resumes at the next scan.  (A device-change rescan while the
+    /// UAC prompt is still up must not consume it early.)
+    trust_ready: bool,
+}
+
+/// A mount the user asked for read/write that first needs trust.
+struct PendingMount {
+    volume: DetectedVolume,
+    letter: char,
 }
 
 impl App {
@@ -234,6 +248,8 @@ impl App {
             taskbar_created: register_taskbar_created(),
             ext4win: mounts::ext4win_path(),
             balloon_at: HashMap::new(),
+            pending_trust: None,
+            trust_ready: false,
         }
     }
 
@@ -384,6 +400,35 @@ impl App {
             }
         }
         self.restore_autostart_mounts();
+        // A mount that was waiting on administrator trust: if the rescan
+        // now shows the volume trusted, restore_autostart may already have
+        // mounted it (read/write, from the fresh scan).  Otherwise mount
+        // it here, or offer read-only if trust still did not take effect.
+        if self.trust_ready {
+            self.trust_ready = false;
+            if let Some(pending) = self.pending_trust.take() {
+                let key = format!("disk:{}", pending.volume.uuid);
+                if self.child_for_key(&key).is_none() {
+                    let fresh = self.detected.as_ref().and_then(|d| {
+                        d.iter()
+                            .find(|v| v.uuid.eq_ignore_ascii_case(&pending.volume.uuid))
+                            .cloned()
+                    });
+                    match fresh {
+                        Some(volume) if volume.trusted => {
+                            self.spawn_detected(volume, pending.letter, false);
+                        }
+                        _ => {
+                            self.offer_read_only_mount(
+                                &pending.volume,
+                                pending.letter,
+                                "the trust did not take effect",
+                            );
+                        }
+                    }
+                }
+            }
+        }
         self.refresh_tray();
         if self.scan_pending {
             self.scan_pending = false;
@@ -476,6 +521,175 @@ impl App {
     }
 
     // -- spawning and watching mount children --
+
+    /// Mount a volume clicked in the flat discovered-volumes list: on its
+    /// remembered letter if it has one, else the first free letter.
+    fn mount_volume_flat(&mut self, volume: DetectedVolume) {
+        let preferred = self
+            .profiles
+            .iter()
+            .find(|p| p.uuid.eq_ignore_ascii_case(&volume.uuid))
+            .map(|p| p.letter)
+            .unwrap_or('D');
+        let Some(letter) = self.choose_letter(preferred) else {
+            self.balloon("ext4win", "no free drive letter", NIIF_WARNING);
+            return;
+        };
+        self.mount_detected(volume, letter, false);
+    }
+
+    /// Mount a detected disk volume the user picked in a menu.
+    ///
+    /// Read/write on a volume the broker does not yet trust cannot just
+    /// proceed (the broker would refuse it), and silently downgrading to
+    /// read-only is how users end up thinking the mount is broken.  So a
+    /// manual read/write pick on an untrusted volume raises the elevation
+    /// prompt to trust it first — the user explicitly asked for writable,
+    /// an administrator explicitly approves, then it mounts read/write.
+    /// Autostart never does this (no interactive prompt at logon); it keeps
+    /// the read-only fallback with its balloon.
+    fn mount_detected(&mut self, volume: DetectedVolume, letter: char, read_only: bool) {
+        if !read_only && !volume.trusted {
+            if self.pending_trust.is_some() {
+                self.balloon(
+                    "ext4win",
+                    "Waiting for administrator approval for another volume first…",
+                    NIIF_WARNING,
+                );
+                return;
+            }
+            self.pending_trust = Some(PendingMount {
+                volume: volume.clone(),
+                letter,
+            });
+            match self.launch_elevated_trust(&volume.uuid) {
+                Ok(()) => {
+                    self.balloon(
+                        "ext4win",
+                        &format!(
+                            "Waiting for administrator approval to enable read/write for {}…",
+                            volume.display_name()
+                        ),
+                        NIIF_INFO,
+                    );
+                }
+                Err(e) => {
+                    self.pending_trust = None;
+                    self.offer_read_only_mount(&volume, letter, &e);
+                }
+            }
+            return;
+        }
+        self.spawn_detected(volume, letter, read_only);
+    }
+
+    /// Spawn a detected-volume mount directly (already trusted, or the
+    /// user picked read-only).
+    fn spawn_detected(&mut self, volume: DetectedVolume, letter: char, read_only: bool) {
+        let request = SpawnRequest {
+            spec: SpawnSpec::Disk {
+                disk: volume.disk,
+                partition: volume.partition,
+                uuid: volume.uuid.clone(),
+                label: volume.display_name(),
+            },
+            letter,
+            effective_read_only: read_only,
+            desired_read_only: read_only,
+            trust_notice: None,
+            remember: true,
+            from_autostart: false,
+        };
+        if let Err(e) = self.spawn_child(request) {
+            self.report_error("ext4win: mount failed", &e);
+        }
+    }
+
+    /// Ask for elevation to run `ext4win-broker trust <uuid>`, then report
+    /// its exit code back on WM_TRUST_DONE from a blocking wait thread.
+    fn launch_elevated_trust(&self, uuid: &str) -> Result<(), String> {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW};
+
+        let broker = match self.ext4win.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join("ext4win-broker.exe"),
+            _ => PathBuf::from("ext4win-broker.exe"),
+        };
+        let verb = wide("runas");
+        let file = wide(&broker.to_string_lossy());
+        let params = wide(&format!("trust {uuid}"));
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = 0x0000_0400; // SEE_MASK_NOCLOSEPROCESS
+        info.hwnd = self.hwnd;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = 0; // SW_HIDE: the UAC prompt is the interface
+                        // SAFETY: fully initialised struct; strings live until the call.
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            return Err(format!(
+                "administrator approval could not be shown ({})",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let process = info.hProcess as usize;
+        let hwnd = self.hwnd as usize;
+        std::thread::spawn(move || {
+            // SAFETY: blocking wait on our own process handle.
+            unsafe { WaitForSingleObject(process as _, u32::MAX) };
+            let code = mounts::exit_code(process).unwrap_or(1);
+            mounts::close_handle(process);
+            // SAFETY: tray window outlives this wait.
+            unsafe { PostMessageW(hwnd as HWND, WM_TRUST_DONE, code as usize, 0) };
+        });
+        Ok(())
+    }
+
+    fn on_trust_done(&mut self, exit_code: u32) {
+        if exit_code == 0 {
+            // Trust may now be in effect; the rescan resumes the mount.
+            self.trust_ready = true;
+            self.start_scan();
+            return;
+        }
+        if let Some(pending) = self.pending_trust.take() {
+            self.offer_read_only_mount(
+                &pending.volume,
+                pending.letter,
+                "administrator approval was declined or failed",
+            );
+        }
+    }
+
+    /// Read/write could not be (or was not) enabled: say so plainly and
+    /// let the user choose read-only instead of guessing for them.
+    fn offer_read_only_mount(&mut self, volume: &DetectedVolume, letter: char, reason: &str) {
+        let text = format!(
+            "{} is not enabled for read/write mount ({reason}).\n\n\
+             An administrator must trust this volume first:\n\
+             ext4win-broker trust {}\n\n\
+             Mount it read-only on {letter}: instead?",
+            volume.display_name(),
+            volume.uuid,
+            letter = letter,
+        );
+        let text_w = wide(&text);
+        let title_w = wide("ext4win: read/write not enabled");
+        // SAFETY: valid strings/window.  4 = MB_YESNO, 0x30 = MB_ICONWARNING.
+        let answer = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                self.hwnd,
+                text_w.as_ptr(),
+                title_w.as_ptr(),
+                0x0000_0034,
+            )
+        };
+        if answer == 6 {
+            // IDYES
+            self.spawn_detected(volume.clone(), letter, true);
+        }
+    }
 
     fn spawn_child(&mut self, request: SpawnRequest) -> Result<(), String> {
         let label = request.spec.label();
@@ -884,24 +1098,18 @@ impl App {
 
         self.add_separator(menu);
 
-        // Mount a detected disk partition.
-        // SAFETY: plain menu creation.
-        let mount_menu = unsafe { CreatePopupMenu() };
+        // Discovered volumes, flat in this menu: one click mounts on the
+        // remembered letter (or the first free one).  No second submenu
+        // level to hover across.  Already-mounted volumes are omitted —
+        // they are listed above with their Open/Unmount actions.
         match (&self.detected, &self.scan_error) {
             (Some(volumes), _) => {
-                if volumes.is_empty() {
-                    self.add_disabled(mount_menu, "(no ext4 partitions found)");
-                }
                 let volumes = volumes.clone();
+                let mut mountable = 0usize;
                 for volume in &volumes {
-                    // Copied out: add_action below needs &mut self.
-                    let mounted_on = self
-                        .children
-                        .iter()
-                        .find(|c| {
-                            matches!(&c.spec, SpawnSpec::Disk { uuid, .. } if uuid.eq_ignore_ascii_case(&volume.uuid))
-                        })
-                        .map(|c| (c.pid, c.letter, c.state));
+                    let already_mounted = self.children.iter().any(|c| {
+                        matches!(&c.spec, SpawnSpec::Disk { uuid, .. } if uuid.eq_ignore_ascii_case(&volume.uuid))
+                    });
                     // With a label or partition name the name comes first and
                     // the numbers locate it; with only the disk model the
                     // display name already says disk + partition, so don't
@@ -935,79 +1143,39 @@ impl App {
                         // display_name() is "… partition N" or "disk D partition N".
                         format!("{}, {}{}", volume.display_name(), size, suffix)
                     };
-                    match mounted_on {
-                        Some((pid, letter, state)) => {
-                            // Already mounted: show the state and offer the
-                            // same Open/Unmount choices as everywhere else,
-                            // right here in the list the user opened.
-                            // SAFETY: plain menu creation.
-                            let sub = unsafe { CreatePopupMenu() };
-                            if state == ChildState::Mounted {
-                                self.add_action(
-                                    sub,
-                                    "Open in Explorer",
-                                    MenuAction::OpenLetter(letter),
-                                    false,
-                                );
-                            } else {
-                                self.add_disabled(sub, "(starting…)");
-                            }
-                            self.add_action(sub, "Unmount", MenuAction::UnmountPid(pid), false);
-                            self.add_submenu(
-                                mount_menu,
-                                &format!("{base} — mounted on {letter}:"),
-                                sub,
-                            );
-                        }
-                        None => {
-                            // SAFETY: plain menu creation.
-                            let sub = unsafe { CreatePopupMenu() };
-                            let free = self.free_letters_now();
-                            for letter in &free {
-                                self.add_action(
-                                    sub,
-                                    &format!("{letter}:  read/write"),
-                                    MenuAction::MountDetected {
-                                        volume: volume.clone(),
-                                        letter: *letter,
-                                        read_only: false,
-                                    },
-                                    false,
-                                );
-                            }
-                            if !free.is_empty() {
-                                self.add_separator(sub);
-                            }
-                            // SAFETY: plain menu creation.
-                            let ro_sub = unsafe { CreatePopupMenu() };
-                            for letter in &free {
-                                self.add_action(
-                                    ro_sub,
-                                    &format!("{letter}:  read-only"),
-                                    MenuAction::MountDetected {
-                                        volume: volume.clone(),
-                                        letter: *letter,
-                                        read_only: true,
-                                    },
-                                    false,
-                                );
-                            }
-                            self.add_submenu(sub, "Mount read-only", ro_sub);
-                            self.add_submenu(mount_menu, &base, sub);
-                        }
+                    if already_mounted {
+                        continue;
                     }
+                    mountable += 1;
+                    self.add_action(
+                        menu,
+                        &base,
+                        MenuAction::MountVolumeFlat {
+                            volume: volume.clone(),
+                        },
+                        false,
+                    );
+                }
+                if mountable == 0 {
+                    self.add_disabled(
+                        menu,
+                        if volumes.is_empty() {
+                            "(no ext4 partitions found)"
+                        } else {
+                            "(all detected volumes are mounted)"
+                        },
+                    );
                 }
             }
             (None, Some(error)) => {
                 let short: String = error.chars().take(60).collect();
-                self.add_disabled(mount_menu, &format!("cannot scan disks: {short}"));
-                self.add_action(mount_menu, "Try again", MenuAction::Refresh, false);
+                self.add_disabled(menu, &format!("cannot scan disks: {short}"));
+                self.add_action(menu, "Try again", MenuAction::Refresh, false);
             }
             (None, None) => {
-                self.add_disabled(mount_menu, "(scanning disks…)");
+                self.add_disabled(menu, "(scanning disks…)");
             }
         }
-        self.add_submenu(menu, "Mount a disk partition", mount_menu);
         self.add_action(menu, "Mount an image…", MenuAction::MountImage, false);
 
         self.add_separator(menu);
@@ -1104,30 +1272,7 @@ impl App {
 
     fn dispatch(&mut self, action: MenuAction) {
         match action {
-            MenuAction::MountDetected {
-                volume,
-                letter,
-                read_only,
-            } => {
-                let trust_notice = (!read_only && !volume.trusted).then(|| volume.uuid.clone());
-                let request = SpawnRequest {
-                    spec: SpawnSpec::Disk {
-                        disk: volume.disk,
-                        partition: volume.partition,
-                        uuid: volume.uuid.clone(),
-                        label: volume.display_name(),
-                    },
-                    letter,
-                    effective_read_only: read_only || !volume.trusted,
-                    desired_read_only: read_only,
-                    trust_notice,
-                    remember: true,
-                    from_autostart: false,
-                };
-                if let Err(e) = self.spawn_child(request) {
-                    self.report_error("ext4win: mount failed", &e);
-                }
-            }
+            MenuAction::MountVolumeFlat { volume } => self.mount_volume_flat(volume),
             MenuAction::MountImage => self.mount_image_flow(),
             MenuAction::MountImageLetter {
                 path,
@@ -1262,23 +1407,7 @@ impl App {
                     self.balloon("ext4win", "no free drive letter", NIIF_WARNING);
                     return;
                 };
-                let trust_notice =
-                    (!profile.read_only && !volume.trusted).then(|| volume.uuid.clone());
-                let display_label = volume.display_name();
-                let _ = self.spawn_child(SpawnRequest {
-                    spec: SpawnSpec::Disk {
-                        disk: volume.disk,
-                        partition: volume.partition,
-                        uuid: volume.uuid,
-                        label: display_label,
-                    },
-                    letter,
-                    effective_read_only: profile.read_only || !trust_notice.is_none(),
-                    desired_read_only: profile.read_only,
-                    trust_notice,
-                    remember: true,
-                    from_autostart: false,
-                });
+                self.mount_detected(volume, letter, profile.read_only);
             }
             Source::Image { path } => {
                 if !path.exists() {
@@ -1732,6 +1861,11 @@ unsafe extern "system" fn wnd_proc(
             app.show_menu();
             0
         }
+        x if x == WM_TRUST_DONE => {
+            // wparam carries the elevated broker-trust process's exit code.
+            app.on_trust_done(wparam as u32);
+            0
+        }
         x if x == WM_SCAN_DONE => {
             // SAFETY: posted by the scan thread with a boxed result.
             let result =
@@ -1910,7 +2044,7 @@ pub fn selftest() -> i32 {
     );
     check(
         "free letters",
-        free_letters(0b101) == ('B'..='Z').filter(|c| *c != 'C').collect::<Vec<_>>(),
+        free_letters(0b101) == ('D'..='Z').collect::<Vec<_>>(),
         &mut lines,
         &mut ok,
     );

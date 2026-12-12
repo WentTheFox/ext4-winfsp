@@ -188,9 +188,12 @@ puts an icon in the notification area. Click it to mount and unmount from a
 menu — no terminal, and no administrator rights for disk partitions, because
 the mounts it starts go through the broker like the CLI does:
 
-* **Mount a disk partition** lists every ext2/3/4 partition the broker can
-  see (label, disk, size, and whether read/write is trusted for it);
-  pick a free drive letter, or use the *Mount read-only* submenu.
+* Every ext2/3/4 partition the broker can see is listed by name right in
+  the tray menu (label or GPT partition name, disk model, size, and whether
+  read/write is trusted for it). Clicking one mounts it on its remembered
+  letter, or the first free letter if it has none (A:, B: and C: are never
+  offered). Already-mounted volumes appear at the top of the menu with
+  Open/Unmount instead.
 * **Mount an image…** picks an image file, then a letter from the same kind
   of menu (with read-only and "remember at logon" choices).
 * Volumes mounted from the tray are **remembered by filesystem UUID** in
@@ -204,8 +207,11 @@ mount must belong to the interactive session). From then on, each logon the
 tray scans for its remembered volumes and mounts the ones present. A volume
 whose disk is not plugged in yet shows as "waiting for …" in the tray
 tooltip and mounts when the disk arrives; an untrusted-for-write volume
-mounts read-only with a balloon tip naming the
-`ext4win-broker trust <uuid>` command to enable writing. Per-volume
+mounts read-only at logon with a balloon tip naming the
+`ext4win-broker trust <uuid>` command. Clicking such a volume in the menu
+instead asks for administrator approval to trust it (the same command,
+elevated), then mounts it read/write; declining offers read-only
+explicitly — a manual pick is never silently downgraded. Per-volume
 **Start automatically at logon** (menu: *Remembered volumes*) and
 **Forget this volume** control the list; forgetting does not unmount.
 
