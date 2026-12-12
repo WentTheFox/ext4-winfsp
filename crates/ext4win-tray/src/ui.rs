@@ -221,6 +221,10 @@ struct App {
     scan_error: Option<String>,
     scanning: bool,
     scan_pending: bool,
+    /// Sequence number of the most recently started scan.  Results carry
+    /// theirs back, so a scan started before a trust grant cannot be
+    /// mistaken for a fresh one afterwards (see `trust_ready_seq`).
+    scan_seq: u64,
     children: Vec<Child>,
     actions: Vec<MenuAction>,
     /// HICON values (as usize), loaded once.
@@ -238,6 +242,10 @@ struct App {
     /// mount resumes at the next scan.  (A device-change rescan while the
     /// UAC prompt is still up must not consume it early.)
     trust_ready: bool,
+    /// Scans with a sequence number at or below this started before the
+    /// trust grant, so their results cannot resolve the pending mount
+    /// (they would report the pre-trust state).
+    trust_ready_seq: u64,
     /// Profiles the user explicitly unmounted in this tray session.  A
     /// WinFsp unmount looks like a volume removal to `WM_DEVICECHANGE`, and
     /// the rescan that follows must not immediately undo the unmount by
@@ -262,6 +270,7 @@ impl App {
             scan_error: None,
             scanning: false,
             scan_pending: false,
+            scan_seq: 0,
             children: Vec::new(),
             actions: Vec::new(),
             icon: load_icon(include_bytes!("../ext4win.ico")),
@@ -272,6 +281,7 @@ impl App {
             balloon_at: HashMap::new(),
             pending_trust: None,
             trust_ready: false,
+            trust_ready_seq: 0,
             autostart_suppressed: HashSet::new(),
         }
     }
@@ -400,10 +410,12 @@ impl App {
             return;
         }
         self.scanning = true;
+        self.scan_seq += 1;
+        let seq = self.scan_seq;
         let hwnd = self.hwnd as usize;
         std::thread::spawn(move || {
             let result = crate::broker::list_volumes();
-            let boxed = Box::into_raw(Box::new(result)) as isize;
+            let boxed = Box::into_raw(Box::new((seq, result))) as isize;
             // SAFETY: hwnd is the tray window, alive for the process; if the
             // post fails the box leaks (a few hundred bytes, once).
             unsafe {
@@ -412,7 +424,7 @@ impl App {
         });
     }
 
-    fn on_scan_done(&mut self, result: Result<Vec<DetectedVolume>, String>) {
+    fn on_scan_done(&mut self, seq: u64, result: Result<Vec<DetectedVolume>, String>) {
         self.scanning = false;
         match result {
             Ok(volumes) => {
@@ -430,7 +442,12 @@ impl App {
         // now shows the volume trusted, restore_autostart may already have
         // mounted it (read/write, from the fresh scan).  Otherwise mount
         // it here, or offer read-only if trust still did not take effect.
-        if self.trust_ready {
+        if self.trust_ready && seq <= self.trust_ready_seq {
+            // This scan started before the trust grant, so its result
+            // still shows the old state.  Keep the mount pending and scan
+            // again; only a scan started after the grant may resolve it.
+            self.start_scan();
+        } else if self.trust_ready {
             self.trust_ready = false;
             if let Some(pending) = self.pending_trust.take() {
                 let key = format!("disk:{}", pending.volume.uuid);
@@ -681,7 +698,10 @@ impl App {
     fn on_trust_done(&mut self, exit_code: u32) {
         if exit_code == 0 {
             // Trust may now be in effect; the rescan resumes the mount.
+            // Any scan already in flight started before the grant and must
+            // not resolve it with stale state.
             self.trust_ready = true;
+            self.trust_ready_seq = self.scan_seq;
             self.start_scan();
             return;
         }
@@ -1967,10 +1987,11 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         x if x == WM_SCAN_DONE => {
-            // SAFETY: posted by the scan thread with a boxed result.
-            let result =
-                unsafe { Box::from_raw(lparam as *mut Result<Vec<DetectedVolume>, String>) };
-            app.on_scan_done(*result);
+            // SAFETY: posted by the scan thread with a boxed (seq, result).
+            let (seq, result) = *unsafe {
+                Box::from_raw(lparam as *mut (u64, Result<Vec<DetectedVolume>, String>))
+            };
+            app.on_scan_done(seq, result);
             0
         }
         x if x == WM_CHILD_LINE => {
