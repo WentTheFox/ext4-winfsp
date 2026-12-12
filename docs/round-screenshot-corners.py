@@ -16,12 +16,14 @@ from PIL import Image, ImageChops, ImageDraw
 HERE = Path(__file__).parent
 ASSETS = HERE / "assets"
 
-# filename -> (inset px, corner radius px). The inset is the capture's
-# ~1px margin around the window.
+# filename -> (inset px, corner radius px), fitted to the rounded
+# corner of the window in each capture (measured from the corner
+# pixels: the captures are tight to the window, so the radius is
+# small — larger values shave the window's own border).
 PARAMS = {
-    "tray-menu.png": (1, 12),
-    "tray-mounted-menu.png": (1, 12),
-    "explorer-root-drive.png": (1, 16),
+    "tray-menu.png": (0, 4),
+    "tray-mounted-menu.png": (0, 4),
+    "explorer-root-drive.png": (0, 7),
 }
 
 
