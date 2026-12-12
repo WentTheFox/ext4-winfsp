@@ -19,6 +19,20 @@ ext4win mount --disk 1 --partition 2 Y:
 ext4win unmount                       # stop the running mount (Ctrl+C works too)
 ```
 
+## Download
+
+Get the installer (`ext4win-setup-<version>.exe`, with its `.sha256`
+alongside) from the [latest release](https://github.com/WentTheFox/ext4-winfsp/releases/latest),
+or build from source as below. You need Windows 10/11 64-bit and
+[WinFsp](https://winfsp.dev) installed (the installer bundles
+`winfsp-x64.dll`; the WinFsp driver itself comes from the WinFsp MSI).
+
+## Screenshots
+
+![Tray menu: mounted volume at the top, discovered partitions flat in the menu, and the Hide dotfiles tick](https://raw.githubusercontent.com/WentTheFox/ext4-winfsp/main/docs/assets/tray-menu.png)
+
+![Explorer: the ext4 drive appears as "root (L:)" with the system drive icon and a penguin badge](https://raw.githubusercontent.com/WentTheFox/ext4-winfsp/main/docs/assets/explorer-root-drive.png)
+
 ## Status
 
 | Phase | What | State |
@@ -62,6 +76,14 @@ WinFsp's `bin` directory is not always on `PATH`.
 To mount, the WinFsp **driver** must be installed (the MSI installs it; it needs
 administrator rights). `ext4win` only links against `winfsp-x64.dll` and talks to
 the installed driver.
+
+## Releasing
+
+Releases are driven by [release-please](https://github.com/googleapis/release-please)
+from Conventional Commits on `main` (`feat:`, `fix:`, `docs:`, `chore:`, …).
+It maintains a release PR that bumps the workspace version in `Cargo.toml`
+and updates `CHANGELOG.md`; merging publishes the GitHub Release, and the
+installer built and tested by that commit's CI run is attached to it.
 
 ## How it works
 

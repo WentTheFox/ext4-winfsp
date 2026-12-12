@@ -1,20 +1,25 @@
 name: Release
 
-# Push a tag such as v0.2.0 to publish a release.  The tag must match the
-# version in Cargo.toml.
-#
-# This workflow builds and tests nothing itself.  CI already runs the format
-# check, clippy, the whole test suite and the installer's install / uninstall
-# test on every push, so a release requires a *successful completed CI run for
-# the tagged commit* and publishes the exact installer that run built and
-# tested.  If CI has not finished yet, or failed, the release fails; wait for a
-# green CI run (or fix it) and re-run this workflow.
+# Attach the CI-built installer to a GitHub Release. Releases are created
+# by release-please (see release-please.yml) from Conventional Commits;
+# this workflow publishes the exact installer that a successful,
+# completed CI run for the tagged commit built and tested, and verifies
+# its checksum and version. Run it again with workflow_dispatch (tag as
+# input) if a release was created with the default GITHUB_TOKEN, which
+# does not trigger workflows.
+
 on:
-  push:
-    tags: ['v*']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach the installer to (e.g. v0.2.0)"
+        required: true
+        type: string
 
 permissions:
-  contents: write   # create the release
+  contents: write   # upload the installer asset
   actions: read     # find and download the CI run's artifact
 
 jobs:
@@ -24,24 +29,39 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Resolve the tag and its commit
+        id: meta
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ github.event.release.tag_name }}" >> "$GITHUB_OUTPUT"
+          fi
+          tag="${{ inputs.tag || github.event.release.tag_name }}"
+          sha=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Release $tag at $sha"
+
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
 
       - name: Check the tag matches Cargo.toml
         run: |
           v=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.+)"/\1/')
-          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $v"; exit 1; }
+          [ "v$v" = "${{ steps.meta.outputs.tag }}" ] || { echo "tag ${{ steps.meta.outputs.tag }} does not match Cargo.toml version $v"; exit 1; }
 
       - name: Require a successful CI run for this exact commit
         id: ci
         run: |
-          run=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --event push \
+          run=$(gh run list --workflow ci.yml --commit "${{ steps.meta.outputs.sha }}" --event push \
                   --json databaseId,status,conclusion \
                   --jq '[.[] | select(.status == "completed")] | first | "\(.databaseId) \(.conclusion)"')
-          echo "CI run for $GITHUB_SHA: ${run:-none}"
+          echo "CI run for ${{ steps.meta.outputs.sha }}: ${run:-none}"
           case "$run" in
             *" success") echo "id=${run% *}" >> "$GITHUB_OUTPUT" ;;
-            "" | "null null") echo "::error::No completed CI run for $GITHUB_SHA. Wait for CI to finish, then re-run this workflow."; exit 1 ;;
-            *) echo "::error::CI did not succeed for $GITHUB_SHA ($run). Fix it, then tag a commit that passes."; exit 1 ;;
+            "" | "null null") echo "::error::No completed CI run for this commit. Wait for CI to finish, then re-run this workflow."; exit 1 ;;
+            *) echo "::error::CI did not succeed for $run. Fix it, then re-run this workflow."; exit 1 ;;
           esac
 
       - name: Download the installer CI built and tested
@@ -51,8 +71,14 @@ jobs:
         working-directory: dist
         run: |
           sha256sum --check ext4win-setup-*.exe.sha256
-          v="${GITHUB_REF_NAME#v}"
+          v="${{ steps.meta.outputs.tag }}"
+          v="${v#v}"
           ls "ext4win-setup-$v.exe" || { echo "::error::the CI artifact is not ext4win-setup-$v.exe"; ls; exit 1; }
 
-      - name: Publish
-        run: gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag dist/ext4win-setup-*
+      - name: Attach the installer to the release
+        run: |
+          if gh release view "${{ steps.meta.outputs.tag }}" >/dev/null 2>&1; then
+            gh release upload "${{ steps.meta.outputs.tag }}" dist/ext4win-setup-* --clobber
+          else
+            gh release create "${{ steps.meta.outputs.tag }}" --generate-notes --verify-tag dist/ext4win-setup-*
+          fi
