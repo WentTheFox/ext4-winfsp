@@ -791,13 +791,94 @@ fn running_mounts() -> Vec<u32> {
 fn ensure_winfsp_dll() -> Result<()> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
 
-    let name = widestring::U16CString::from_str("winfsp-x64.dll")
-        .map_err(|_| anyhow::anyhow!("invalid DLL name"))?;
-    let handle = unsafe { LoadLibraryW(name.as_ptr()) };
-    if handle.is_null() {
-        bail!("cannot load winfsp-x64.dll; install WinFsp or put the DLL next to ext4win.exe");
+    let load = |path: &str| -> bool {
+        let Ok(name) = widestring::U16CString::from_str(path) else {
+            return false;
+        };
+        !unsafe { LoadLibraryW(name.as_ptr()) }.is_null()
+    };
+    // Next to this exe (the installer ships it there), or anywhere the
+    // standard search finds it.
+    if load("winfsp-x64.dll") {
+        return Ok(());
     }
-    Ok(())
+    // WinFsp's bin directory is not necessarily on PATH (the tray spawns
+    // mounts with the logon environment, which does not have it), but the
+    // installer records it.  Fall back to that absolute path so a mount
+    // started from anywhere works.
+    for key in [r"SOFTWARE\WOW6432Node\WinFsp", r"SOFTWARE\WinFsp"] {
+        if let Some(dir) = registry_string(key, "InstallDir") {
+            let dll = format!(r"{}\bin\winfsp-x64.dll", dir.trim_end_matches('\\'));
+            if load(&dll) {
+                return Ok(());
+            }
+        }
+    }
+    bail!("cannot load winfsp-x64.dll; install WinFsp or put the DLL next to ext4win.exe");
+}
+
+/// One `REG_SZ` value under HKLM, for locating the WinFsp install dir.
+fn registry_string(subkey: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+
+    let key_wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut hkey = std::ptr::null_mut();
+    // SAFETY: valid key name and out pointer.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            key_wide.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let name_wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut size = 0u32;
+    // SAFETY: size query with a null buffer.
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_wide.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if rc != 0 || size == 0 {
+        // SAFETY: ours.
+        unsafe { RegCloseKey(hkey) };
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize) / 2 + 1];
+    let mut written = (buf.len() * 2) as u32;
+    // SAFETY: buffer sized by the query.
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_wide.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut written,
+        )
+    };
+    // SAFETY: ours.
+    unsafe { RegCloseKey(hkey) };
+    if rc != 0 {
+        return None;
+    }
+    Some(
+        String::from_utf16_lossy(&buf)
+            .trim_end_matches('\0')
+            .to_string(),
+    )
 }
 
 /// The mount point as a path prefix: `X:` for a drive letter, the directory

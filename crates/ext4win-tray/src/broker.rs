@@ -14,16 +14,26 @@ pub struct DetectedVolume {
     pub label: String,
     /// The volume's UUID is in the broker's read/write allow list.
     pub trusted: bool,
+    /// GPT partition name, when the broker reported one.
+    pub partition_name: String,
+    /// Disk vendor + model, when the broker could read it.
+    pub disk_name: String,
 }
 
 impl DetectedVolume {
+    /// The friendliest name available: ext label, then GPT partition name,
+    /// then the disk model with its partition number, then plain
+    /// disk/partition numbers.  Never a UUID fragment — nobody recognises
+    /// their volume as "volume 5ad1ee2f".
     pub fn display_name(&self) -> String {
         if !self.label.is_empty() {
             self.label.clone()
-        } else if self.uuid.len() >= 8 {
-            format!("volume {}", &self.uuid[..8])
+        } else if !self.partition_name.is_empty() {
+            self.partition_name.clone()
+        } else if !self.disk_name.is_empty() {
+            format!("{} partition {}", self.disk_name, self.partition)
         } else {
-            "ext4 volume".to_string()
+            format!("disk {} partition {}", self.disk, self.partition)
         }
     }
 }
@@ -59,10 +69,13 @@ pub fn list_volumes() -> Result<Vec<DetectedVolume>, String> {
 /// ```text
 /// OK
 /// VOL <disk> <partition> <length> <uuid> <label-hex|-> <trusted>
+///     [<partition-name-hex|-> [<disk-name-hex|->]]
 /// ```
 ///
-/// Malformed `VOL` lines are skipped (a scan result is advisory; the mount
-/// itself is still checked by the broker), but a missing `OK` is an error.
+/// The two name fields were added after the first release; a reply without
+/// them (older broker) still parses.  Malformed `VOL` lines are skipped (a
+/// scan result is advisory; the mount itself is still checked by the
+/// broker), but a missing `OK` is an error.
 pub fn parse_list_reply(text: &str) -> Result<Vec<DetectedVolume>, String> {
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let Some(first) = lines.next() else {
@@ -78,7 +91,7 @@ pub fn parse_list_reply(text: &str) -> Result<Vec<DetectedVolume>, String> {
     let mut out = Vec::new();
     for line in lines {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() != 7 || parts[0] != "VOL" {
+        if !(7..=9).contains(&parts.len()) || parts[0] != "VOL" {
             continue;
         }
         let (Ok(disk), Ok(partition), Ok(length)) =
@@ -93,6 +106,8 @@ pub fn parse_list_reply(text: &str) -> Result<Vec<DetectedVolume>, String> {
             uuid: parts[4].to_ascii_lowercase(),
             label: decode_label(parts[5]),
             trusted: parts[6] == "1",
+            partition_name: parts.get(7).map_or_else(String::new, |h| decode_label(h)),
+            disk_name: parts.get(8).map_or_else(String::new, |h| decode_label(h)),
         });
     }
     Ok(out)
@@ -128,9 +143,10 @@ mod tests {
 
     #[test]
     fn parses_a_reply() {
+        // First line is the pre-names 7-field form; second carries names.
         let text = "OK\n\
             VOL 3 1 67108864000 01234567-89AB-CDEF-0123-456789ABCDEF 6d7920737469636b 1\n\
-            VOL 2 4 1048576 aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee - 0\n\
+            VOL 2 4 1048576 aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee - 0 6c696e7578 53616d73756e6720535344\n\
             garbage\n";
         let v = parse_list_reply(text).unwrap();
         assert_eq!(v.len(), 2);
@@ -138,8 +154,34 @@ mod tests {
         assert_eq!(v[0].label, "my stick");
         assert!(v[0].trusted);
         assert_eq!(v[0].uuid, "01234567-89ab-cdef-0123-456789abcdef");
+        assert_eq!(v[0].partition_name, "");
+        assert_eq!(v[0].disk_name, "");
         assert!(!v[1].trusted);
         assert_eq!(v[1].label, "");
+        assert_eq!(v[1].partition_name, "linux");
+        assert_eq!(v[1].disk_name, "Samsung SSD");
+        assert_eq!(v[0].display_name(), "my stick");
+        assert_eq!(v[1].display_name(), "linux");
+    }
+
+    #[test]
+    fn display_names_never_show_a_uuid() {
+        let bare = DetectedVolume {
+            disk: 2,
+            partition: 2,
+            length: 1,
+            uuid: "5ad1ee2f-0e7e-4af8-ad17-8d5cbc843006".into(),
+            label: String::new(),
+            trusted: false,
+            partition_name: String::new(),
+            disk_name: "Samsung SSD 980 PRO 500GB".into(),
+        };
+        assert_eq!(bare.display_name(), "Samsung SSD 980 PRO 500GB partition 2");
+        let anonymous = DetectedVolume {
+            disk_name: String::new(),
+            ..bare
+        };
+        assert_eq!(anonymous.display_name(), "disk 2 partition 2");
     }
 
     #[test]

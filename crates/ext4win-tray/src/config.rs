@@ -45,20 +45,32 @@ impl Profile {
         }
     }
 
-    /// Short human name for menus and balloons.
+    /// Short human name for menus and balloons.  A stored label from an
+    /// older tray could be the generated `volume <uuid-prefix>` fallback;
+    /// treat that as no label rather than showing it forever.
     pub fn display_name(&self) -> String {
-        if !self.label.is_empty() {
+        if !self.label.is_empty() && !looks_like_uuid_fallback(&self.label) {
             self.label.clone()
-        } else if let Source::Image { path } = &self.source {
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string())
-        } else if self.uuid.len() >= 8 {
-            format!("volume {}", &self.uuid[..8])
         } else {
-            "ext4 volume".to_string()
+            match &self.source {
+                Source::Image { path } => path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string()),
+                Source::Disk { disk, partition } => {
+                    format!("disk {disk} partition {partition}")
+                }
+            }
         }
     }
+}
+
+/// `volume 5ad1ee2f` — the old UUID-prefix fallback, never a real label a
+/// user would have chosen.
+fn looks_like_uuid_fallback(label: &str) -> bool {
+    label
+        .strip_prefix("volume ")
+        .is_some_and(|rest| rest.len() == 8 && rest.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// `%LOCALAPPDATA%\ext4win\mounts.ini`, if `LOCALAPPDATA` is set.
@@ -319,6 +331,17 @@ uuid=ignored\n\
         assert!(!profiles[0].autostart);
         assert_eq!(profiles[1].letter, 'Q');
         assert!(matches!(profiles[1].source, Source::Image { .. }));
+    }
+
+    #[test]
+    fn display_name_skips_legacy_uuid_labels() {
+        let mut p = disk_profile();
+        p.label = "volume 01234567".into();
+        assert_eq!(p.display_name(), "disk 3 partition 1");
+        p.label = "Samsung SSD 980 PRO 500GB partition 1".into();
+        assert_eq!(p.display_name(), "Samsung SSD 980 PRO 500GB partition 1");
+        p.label = "volume of data".into();
+        assert_eq!(p.display_name(), "volume of data");
     }
 
     #[test]

@@ -101,13 +101,16 @@ impl SpawnSpec {
 
     fn label(&self) -> String {
         match self {
-            SpawnSpec::Disk { label, uuid, .. } => {
+            SpawnSpec::Disk {
+                label,
+                disk,
+                partition,
+                ..
+            } => {
                 if !label.is_empty() {
                     label.clone()
-                } else if uuid.len() >= 8 {
-                    format!("volume {}", &uuid[..8])
                 } else {
-                    "ext4 volume".into()
+                    format!("disk {disk} partition {partition}")
                 }
             }
             SpawnSpec::Image { path } => path
@@ -280,6 +283,24 @@ impl App {
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
+    /// A modal error for failures the user just asked for.  Balloons are
+    /// too easy to miss entirely (they expire in seconds and follow the
+    /// system's notification settings); a mount the user clicked for
+    /// should say so until dismissed.  Autostart failures keep balloons.
+    fn report_error(&self, title: &str, text: &str) {
+        let text_w = wide(text);
+        let title_w = wide(title);
+        // SAFETY: valid strings and window.  0x10 = MB_ICONERROR.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                self.hwnd,
+                text_w.as_ptr(),
+                title_w.as_ptr(),
+                0x0000_0010,
+            )
+        };
+    }
+
     fn balloon_once(&mut self, key: &str, title: &str, text: &str, flags: u32) {
         let now = Instant::now();
         if let Some(at) = self.balloon_at.get(key) {
@@ -405,7 +426,7 @@ impl App {
                             disk: volume.disk,
                             partition: volume.partition,
                             uuid: volume.uuid.clone(),
-                            label: volume.label.clone(),
+                            label: volume.display_name(),
                         },
                         letter,
                         effective_read_only: effective_ro,
@@ -494,6 +515,16 @@ impl App {
             // SAFETY: see above.
             unsafe { PostMessageW(hwnd as HWND, WM_CHILD_EXIT, pid as usize, 0) };
         });
+        if !request.from_autostart {
+            // Immediate feedback: the menu has already disappeared by the
+            // time anything else can report, and a balloon nobody notices
+            // (focus assist, a glance away) must not be the only signal.
+            self.balloon(
+                "ext4win",
+                &format!("Mounting {} on {}:…", label, request.letter),
+                NIIF_INFO,
+            );
+        }
         self.children.push(Child {
             pid,
             process: spawned.process,
@@ -665,8 +696,18 @@ impl App {
                         child.label, child.letter
                     )
                 };
-                let key = child.profile_key().unwrap_or_else(|| child.label.clone());
-                self.balloon_once(&key, "ext4win: mount failed", &text, NIIF_ERROR);
+                if child.from_autostart {
+                    let key = child.profile_key().unwrap_or_else(|| child.label.clone());
+                    self.balloon_once(&key, "ext4win: mount failed", &text, NIIF_ERROR);
+                } else {
+                    let log = config::log_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "the tray log".into());
+                    self.report_error(
+                        "ext4win: mount failed",
+                        &format!("{text}\n\nDetails were written to {log}."),
+                    );
+                }
             }
             ChildState::Mounted => {
                 if !child.unmount_requested {
@@ -853,26 +894,62 @@ impl App {
                 }
                 let volumes = volumes.clone();
                 for volume in &volumes {
-                    let mounted_on = self.children.iter().find(|c| {
-                        matches!(&c.spec, SpawnSpec::Disk { uuid, .. } if uuid.eq_ignore_ascii_case(&volume.uuid))
-                    });
-                    let base = format!(
-                        "{} — disk {} partition {}, {}{}",
-                        volume.display_name(),
-                        volume.disk,
-                        volume.partition,
-                        human_size(volume.length),
-                        if volume.trusted {
-                            ""
-                        } else {
-                            " (read-only until trusted)"
-                        },
-                    );
+                    // Copied out: add_action below needs &mut self.
+                    let mounted_on = self
+                        .children
+                        .iter()
+                        .find(|c| {
+                            matches!(&c.spec, SpawnSpec::Disk { uuid, .. } if uuid.eq_ignore_ascii_case(&volume.uuid))
+                        })
+                        .map(|c| (c.pid, c.letter, c.state));
+                    // With a label or partition name the name comes first and
+                    // the numbers locate it; with only the disk model the
+                    // display name already says disk + partition, so don't
+                    // repeat them ("…500GB partition 2 — disk 2 partition 2").
+                    let suffix = if volume.trusted {
+                        ""
+                    } else {
+                        " (read-only until trusted)"
+                    };
+                    let base = if !volume.label.is_empty() || !volume.partition_name.is_empty() {
+                        format!(
+                            "{} — disk {} partition {}, {}{}",
+                            volume.display_name(),
+                            volume.disk,
+                            volume.partition,
+                            human_size(volume.length),
+                            suffix,
+                        )
+                    } else {
+                        format!(
+                            "{}, {}{}",
+                            volume.display_name(),
+                            human_size(volume.length),
+                            suffix,
+                        )
+                    };
                     match mounted_on {
-                        Some(child) => {
-                            self.add_disabled(
+                        Some((pid, letter, state)) => {
+                            // Already mounted: show the state and offer the
+                            // same Open/Unmount choices as everywhere else,
+                            // right here in the list the user opened.
+                            // SAFETY: plain menu creation.
+                            let sub = unsafe { CreatePopupMenu() };
+                            if state == ChildState::Mounted {
+                                self.add_action(
+                                    sub,
+                                    "Open in Explorer",
+                                    MenuAction::OpenLetter(letter),
+                                    false,
+                                );
+                            } else {
+                                self.add_disabled(sub, "(starting…)");
+                            }
+                            self.add_action(sub, "Unmount", MenuAction::UnmountPid(pid), false);
+                            self.add_submenu(
                                 mount_menu,
-                                &format!("{base} — mounted on {}:", child.letter),
+                                &format!("{base} — mounted on {letter}:"),
+                                sub,
                             );
                         }
                         None => {
@@ -937,12 +1014,11 @@ impl App {
                 // SAFETY: plain menu creation.
                 let sub = unsafe { CreatePopupMenu() };
                 let key = profile.key();
-                let mounted = self.child_for_key(&key);
+                // Copied out: add_action below needs &mut self.
+                let mounted = self.child_for_key(&key).map(|c| (c.pid, c.letter, c.state));
                 let state = match mounted {
-                    Some(child) => match child.state {
-                        ChildState::Starting => "starting…".to_string(),
-                        ChildState::Mounted => format!("mounted on {}:", child.letter),
-                    },
+                    Some((_, _, ChildState::Starting)) => "starting…".to_string(),
+                    Some((_, letter, ChildState::Mounted)) => format!("mounted on {letter}:"),
                     None if !profile.autostart => "not mounted".to_string(),
                     None => match &profile.source {
                         Source::Disk { .. } => {
@@ -964,15 +1040,27 @@ impl App {
                         }
                     },
                 };
-                if mounted.is_some() {
-                    self.add_disabled(sub, &format!("({state})"));
-                } else {
-                    self.add_action(
-                        sub,
-                        "Mount now",
-                        MenuAction::MountProfile(key.clone()),
-                        false,
-                    );
+                match mounted {
+                    Some((pid, letter, child_state)) => {
+                        self.add_disabled(sub, &format!("({state})"));
+                        if child_state == ChildState::Mounted {
+                            self.add_action(
+                                sub,
+                                "Open in Explorer",
+                                MenuAction::OpenLetter(letter),
+                                false,
+                            );
+                        }
+                        self.add_action(sub, "Unmount", MenuAction::UnmountPid(pid), false);
+                    }
+                    None => {
+                        self.add_action(
+                            sub,
+                            "Mount now",
+                            MenuAction::MountProfile(key.clone()),
+                            false,
+                        );
+                    }
                 }
                 self.add_action(
                     sub,
@@ -1020,7 +1108,7 @@ impl App {
                         disk: volume.disk,
                         partition: volume.partition,
                         uuid: volume.uuid.clone(),
-                        label: volume.label.clone(),
+                        label: volume.display_name(),
                     },
                     letter,
                     effective_read_only: read_only || !volume.trusted,
@@ -1030,7 +1118,7 @@ impl App {
                     from_autostart: false,
                 };
                 if let Err(e) = self.spawn_child(request) {
-                    self.balloon("ext4win", &e, NIIF_ERROR);
+                    self.report_error("ext4win: mount failed", &e);
                 }
             }
             MenuAction::MountImage => self.mount_image_flow(),
@@ -1169,12 +1257,13 @@ impl App {
                 };
                 let trust_notice =
                     (!profile.read_only && !volume.trusted).then(|| volume.uuid.clone());
+                let display_label = volume.display_name();
                 let _ = self.spawn_child(SpawnRequest {
                     spec: SpawnSpec::Disk {
                         disk: volume.disk,
                         partition: volume.partition,
                         uuid: volume.uuid,
-                        label: volume.label,
+                        label: display_label,
                     },
                     letter,
                     effective_read_only: profile.read_only || !trust_notice.is_none(),

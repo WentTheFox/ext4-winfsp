@@ -131,7 +131,8 @@ ext4win-broker trusted           # list them
 
 The UUID is shown by `ext4win info --disk N --partition P --broker`, and in the
 broker's refusal message.  A `LIST` request enumerates every ext partition
-(disk, partition, size, UUID, label, trusted) for the tray app; it grants no
+(disk, partition, size, UUID, label, trusted, GPT partition name, disk model)
+for the tray app; it grants no
 handle and skips the system disk.  Every grant and refusal is written to the Windows
 Application event log (source `ext4win-broker`).
 `installer/test-broker.ps1` tests all of this against a virtual disk.

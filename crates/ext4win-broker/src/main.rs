@@ -16,7 +16,8 @@
 //!
 //! request:  LIST
 //! reply:    OK
-//!           VOL <disk> <partition> <length-in-bytes> <uuid> <label-as-hex|-> <trusted 0|1>
+//!           VOL <disk> <partition> <length-in-bytes> <uuid> <label-as-hex|->
+//!               <trusted 0|1> <partition-name-as-hex|-> <disk-name-as-hex|->
 //!           ... (one line per ext2/3/4 partition, then the broker hangs up)
 //!           ERR <message>
 //! ```
@@ -126,7 +127,9 @@ mod policy {
 
     /// One ext2/3/4 partition found by a `LIST` scan.  `trusted` mirrors the
     /// read/write allow list, so the tray can say a volume is read-only until
-    /// trusted instead of discovering it from a refused mount.
+    /// trusted instead of discovering it from a refused mount.  The names are
+    /// for humans: the ext label is often empty, so the GPT partition name
+    /// and the disk model give the tray something friendly to show.
     #[derive(Debug, PartialEq, Eq)]
     pub struct DetectedVolume {
         pub disk: u32,
@@ -135,6 +138,29 @@ mod policy {
         pub uuid: [u8; 16],
         pub label: String,
         pub trusted: bool,
+        /// GPT partition name (empty on MBR disks and when unset).
+        pub partition_name: String,
+        /// Disk vendor + model, e.g. "Samsung SSD 980 PRO 500GB".
+        pub disk_name: String,
+    }
+
+    /// Join a storage descriptor's vendor and product strings into one
+    /// display name ("Samsung" + "SSD 980 PRO 500GB"), tolerating either
+    /// being absent or the product already carrying the vendor.
+    pub fn combine_disk_name(vendor: &str, product: &str) -> String {
+        let (vendor, product) = (vendor.trim(), product.trim());
+        match (vendor.is_empty(), product.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => vendor.to_string(),
+            (true, false) => product.to_string(),
+            (false, false) => {
+                if product.starts_with(vendor) {
+                    product.to_string()
+                } else {
+                    format!("{vendor} {product}")
+                }
+            }
+        }
     }
 
     /// The label as lowercase hex of its UTF-8 bytes (`-` when empty), so a
@@ -147,16 +173,19 @@ mod policy {
         }
     }
 
-    /// `VOL <disk> <partition> <length> <uuid> <label-hex> <trusted>`
+    /// `VOL <disk> <partition> <length> <uuid> <label-hex> <trusted>
+    /// <partition-name-hex> <disk-name-hex>`
     pub fn format_volume_line(v: &DetectedVolume) -> String {
         format!(
-            "VOL {} {} {} {} {} {}",
+            "VOL {} {} {} {} {} {} {} {}",
             v.disk,
             v.partition,
             v.length,
             format_uuid(&v.uuid),
             label_hex(&v.label),
-            if v.trusted { 1 } else { 0 }
+            if v.trusted { 1 } else { 0 },
+            label_hex(&v.partition_name),
+            label_hex(&v.disk_name),
         )
     }
 
@@ -388,12 +417,23 @@ mod policy {
                 uuid: [0xab; 16],
                 label: "my stick".into(),
                 trusted: true,
+                partition_name: String::new(),
+                disk_name: "Samsung SSD 980".into(),
             };
             assert_eq!(
                 format_volume_line(&v),
-                "VOL 3 1 67108864000 abababab-abab-abab-abab-abababababab 6d7920737469636b 1"
+                "VOL 3 1 67108864000 abababab-abab-abab-abab-abababababab \
+                 6d7920737469636b 1 - 53616d73756e672053534420393830"
             );
             assert_eq!(label_hex(""), "-");
+            assert_eq!(
+                combine_disk_name("Samsung", "SSD 980 PRO 500GB"),
+                "Samsung SSD 980 PRO 500GB"
+            );
+            assert_eq!(combine_disk_name("Samsung", "Samsung SSD"), "Samsung SSD");
+            assert_eq!(combine_disk_name("", "SSD"), "SSD");
+            assert_eq!(combine_disk_name("Samsung", ""), "Samsung");
+            assert_eq!(combine_disk_name("", ""), "");
 
             // Layout entries: MBR (0) and GPT (1) count; RAW gaps (2) and
             // unnumbered or empty entries do not.
@@ -1111,7 +1151,8 @@ mod win {
             let Some(layout) = drive_layout(disk) else {
                 continue;
             };
-            for (partition, _length) in layout {
+            let disk_name = disk_display_name(disk);
+            for (partition, _length, partition_name) in layout {
                 let device = format!(r"\\?\GLOBALROOT\Device\Harddisk{disk}\Partition{partition}");
                 let Ok(mut file) = OpenOptions::new()
                     .read(true)
@@ -1139,18 +1180,21 @@ mod win {
                     uuid: ext.uuid,
                     label: ext.label,
                     trusted: allowed.contains(&ext.uuid),
+                    partition_name,
+                    disk_name: disk_name.clone(),
                 });
             }
         }
         found
     }
 
-    /// The partitions of one disk as `(partition number, length in bytes)`,
+    /// The partitions of one disk as `(partition number, length, GPT name)`,
     /// from `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`.  Partition numbers are the ones
     /// `OPEN` and `\\?\GLOBALROOT\Device\Harddisk<d>\Partition<p>` mean.
-    fn drive_layout(disk: u32) -> Option<Vec<(u32, u64)>> {
+    fn drive_layout(disk: u32) -> Option<Vec<(u32, u64, String)>> {
         use windows_sys::Win32::System::Ioctl::{
             DRIVE_LAYOUT_INFORMATION_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, PARTITION_INFORMATION_EX,
+            PARTITION_STYLE_GPT,
         };
 
         let device = format!(r"\\.\PhysicalDrive{disk}");
@@ -1200,7 +1244,21 @@ mod win {
                     e.PartitionNumber,
                     e.PartitionLength.max(0) as u64,
                 ) {
-                    parts.push((e.PartitionNumber, e.PartitionLength.max(0) as u64));
+                    // The GPT union member is only meaningful on GPT entries.
+                    let partition_name = if e.PartitionStyle == PARTITION_STYLE_GPT {
+                        // SAFETY: style-checked union access; Name is a fixed
+                        // NUL-padded UTF-16 array inside the entry.
+                        let raw = unsafe { e.Anonymous.Gpt.Name };
+                        let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+                        String::from_utf16_lossy(&raw[..end]).trim().to_string()
+                    } else {
+                        String::new()
+                    };
+                    parts.push((
+                        e.PartitionNumber,
+                        e.PartitionLength.max(0) as u64,
+                        partition_name,
+                    ));
                 }
             }
             return Some(parts);
@@ -1265,6 +1323,53 @@ mod win {
             length,
             policy::format_uuid(&ext.uuid)
         ))
+    }
+
+    /// "Samsung SSD 980 PRO 500GB" for a physical disk, from its storage
+    /// descriptor's vendor/product strings.  Empty when the query fails —
+    /// the name is advisory only.
+    fn disk_display_name(disk: u32) -> String {
+        use windows_sys::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
+
+        let device = format!(r"\\.\PhysicalDrive{disk}");
+        let Ok(file) = OpenOptions::new().read(true).open(&device) else {
+            return String::new();
+        };
+        // STORAGE_PROPERTY_QUERY { PropertyId = StorageDeviceProperty,
+        // QueryType = PropertyStandardQuery } — all zero, hence 12 bytes.
+        let query = [0u8; 12];
+        let mut buf = vec![0u8; 4096];
+        let mut returned = 0u32;
+        // SAFETY: valid handle and buffers.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle() as HANDLE,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                query.as_ptr().cast(),
+                query.len() as u32,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        if ok == 0 || returned < 36 {
+            return String::new();
+        }
+        // STORAGE_DEVICE_DESCRIPTOR: VendorIdOffset at 12, ProductIdOffset
+        // at 16 (Version/Size/DeviceType… precede them, RawProperties at 32).
+        let offset = |at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
+        let string_at = |off: usize| -> String {
+            if off == 0 || off >= buf.len() {
+                return String::new();
+            }
+            let end = buf[off..]
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(buf.len(), |p| off + p);
+            String::from_utf8_lossy(&buf[off..end]).trim().to_string()
+        };
+        policy::combine_disk_name(&string_at(offset(12)), &string_at(offset(16)))
     }
 
     fn partition_length(file: &File) -> Option<u64> {

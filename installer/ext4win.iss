@@ -37,6 +37,9 @@ CloseApplications=no
 Source: "..\target\release\ext4win.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\ext4win-broker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\ext4win-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+; ext4win delay-loads this and WinFsp's bin dir is not on PATH, so the DLL
+; must sit next to ext4win.exe or no mount can start.
+Source: "..\target\release\winfsp-x64.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\crates\ext4win-tray\ext4win.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\NOTICE"; DestDir: "{app}"; DestName: "NOTICE.txt"; Flags: ignoreversion

@@ -49,6 +49,7 @@ if ($code -ne 0) { Get-Content $log -Tail 40; throw "installer exit code $code" 
 Assert (Test-Path "$dir\ext4win.exe") 'ext4win.exe installed'
 Assert (Test-Path "$dir\ext4win-broker.exe") 'ext4win-broker.exe installed'
 Assert (Test-Path "$dir\ext4win-tray.exe") 'ext4win-tray.exe installed'
+Assert (Test-Path "$dir\winfsp-x64.dll") 'winfsp-x64.dll installed next to ext4win.exe (PATH has no WinFsp bin)'
 Assert (Test-Path "$dir\ext4win.ico") 'tray icon installed'
 # The tray is a GUI program: Start-Process -Wait is what actually waits.
 $traySelf = Start-Process "$dir\ext4win-tray.exe" -ArgumentList '--selftest' -Wait -PassThru
