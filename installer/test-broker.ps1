@@ -199,7 +199,7 @@ public static class RawDev {
     $r = Ask "OPEN $n $p1 rw"
     Assert ($r -match '^OK ') "read/write is granted once trusted ($r)"
     $r = AskAll 'LIST'
-    Assert ($r -match "(?m)^VOL $n $p1 \d+ $uuid [0-9a-f-]+ 1\r?$") "LIST marks the volume trusted ($r)"
+    Assert ($r -match "(?m)^VOL $n $p1 \d+ $uuid [0-9a-f-]+ 1(\s|\r?$)") "LIST marks the volume trusted ($r)"
 
     Write-Host '--- a read/write mount: write a file, unmount, read it back'
     $mp = Start-Process $ext4win -ArgumentList 'mount', '--disk', $n, '--partition', $p1, '--broker', 'T:', '-vv' -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $work 'rw-mount.err')
