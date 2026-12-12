@@ -228,6 +228,9 @@ pub struct Driver {
     stats: Option<std::sync::Arc<ext4fs::IoStats>>,
     /// Present when security descriptors are synthesized from the mode bits.
     acl: Option<Acl>,
+    /// Label to present when the filesystem's own ext label is empty (the
+    /// GPT partition name): Explorer shows "Local Disk" otherwise.
+    volume_label: Option<String>,
 }
 
 impl Driver {
@@ -283,7 +286,13 @@ impl Driver {
             read_only,
             stats: None,
             acl: None,
+            volume_label: None,
         }
+    }
+
+    /// Present `label` as the volume label when the ext label is empty.
+    pub fn set_volume_label(&mut self, label: Option<String>) {
+        self.volume_label = label.filter(|s| !s.is_empty());
     }
 
     /// Present ext4 ownership and mode bits as security descriptors, so
@@ -1241,7 +1250,12 @@ impl FileSystemContext for Driver {
         let bs = fs.block_size() as u64;
         out_volume_info.total_size = blocks.saturating_mul(bs);
         out_volume_info.free_size = free.saturating_mul(bs);
-        out_volume_info.set_volume_label(&fs.superblock().volume_name);
+        let label = self
+            .volume_label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&fs.superblock().volume_name);
+        out_volume_info.set_volume_label(label);
         Ok(())
     }
 

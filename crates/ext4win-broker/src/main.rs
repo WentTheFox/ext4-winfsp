@@ -11,8 +11,12 @@
 //!
 //! ```text
 //! request:  OPEN <disk> <partition> <ro|rw>
-//! reply:    OK <handle-in-the-client> <length-in-bytes> <uuid>
+//! reply:    OK <handle-in-the-client> <length-in-bytes> <uuid> <label-as-hex|->
 //!           ERR <message>
+//!
+//! The `OPEN` label is what Explorer should show for the drive: the ext
+//! volume label when the filesystem has one, else the GPT partition name
+//! (often empty too, in which case Explorer falls back to "Local Disk").
 //!
 //! request:  LIST
 //! reply:    OK
@@ -165,6 +169,16 @@ mod policy {
 
     /// The label as lowercase hex of its UTF-8 bytes (`-` when empty), so a
     /// `VOL` line stays one whitespace-free token whatever the label holds.
+    /// The name to present for a volume in Explorer: its ext label when it
+    /// has one, else its GPT partition name.
+    pub fn presented_label<'a>(ext_label: &'a str, partition_name: &'a str) -> &'a str {
+        if ext_label.is_empty() {
+            partition_name
+        } else {
+            ext_label
+        }
+    }
+
     pub fn label_hex(label: &str) -> String {
         if label.is_empty() {
             "-".to_string()
@@ -426,6 +440,9 @@ mod policy {
                  6d7920737469636b 1 - 53616d73756e672053534420393830"
             );
             assert_eq!(label_hex(""), "-");
+            assert_eq!(presented_label("data", "root"), "data");
+            assert_eq!(presented_label("", "root"), "root");
+            assert_eq!(presented_label("", ""), "");
             assert_eq!(
                 combine_disk_name("Samsung", "SSD 980 PRO 500GB"),
                 "Samsung SSD 980 PRO 500GB"
@@ -1297,6 +1314,18 @@ mod win {
         let length = partition_length(&file)
             .ok_or_else(|| format!("cannot determine the size of {device}"))?;
 
+        // What Explorer should call the drive: the ext label if any, else
+        // the GPT partition name (the client presents both unchanged).
+        let partition_name = drive_layout(req.disk)
+            .and_then(|parts| {
+                parts
+                    .into_iter()
+                    .find(|(number, _, _)| *number == req.partition)
+                    .map(|(_, _, name)| name)
+            })
+            .unwrap_or_default();
+        let presented = policy::presented_label(&ext.label, &partition_name);
+
         let access = FILE_GENERIC_READ | if req.write { FILE_GENERIC_WRITE } else { 0 };
         let mut remote: HANDLE = null_mut();
         // SAFETY: duplicating our own valid handle into the client process.
@@ -1318,10 +1347,11 @@ mod win {
             ));
         }
         Ok(format!(
-            "OK {} {} {}",
+            "OK {} {} {} {}",
             remote as usize,
             length,
-            policy::format_uuid(&ext.uuid)
+            policy::format_uuid(&ext.uuid),
+            policy::label_hex(presented)
         ))
     }
 

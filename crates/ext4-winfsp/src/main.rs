@@ -122,7 +122,10 @@ impl SourceArgs {
         }
     }
 
-    fn open(&self, write: bool) -> Result<Box<dyn Backend>> {
+    /// Open the source.  The returned label is what Explorer should show
+    /// when the filesystem itself has no ext label: the GPT partition name
+    /// (from the broker's `OPEN` reply, or parsed here for direct mounts).
+    fn open(&self, write: bool) -> Result<(Box<dyn Backend>, Option<String>)> {
         self.validate()?;
         if let Some(image) = &self.image {
             let file = FileBackend::open(image, !write)
@@ -131,7 +134,7 @@ impl SourceArgs {
             // real disk, so the filesystem can be mounted straight out of a
             // backup.
             let Some(partition) = self.partition else {
-                return Ok(Box::new(file));
+                return Ok((Box::new(file), None));
             };
             let mut table = file;
             let (kind, parts) = ext4fs::parttab::parse(&mut table).with_context(|| {
@@ -147,7 +150,11 @@ impl SourceArgs {
                     )
                 })?;
             let (offset, size) = (part.offset, part.size);
-            return Ok(Box::new(SliceBackend::new(Box::new(table), offset, size)));
+            let name = (!part.name.is_empty()).then(|| part.name.clone());
+            return Ok((
+                Box::new(SliceBackend::new(Box::new(table), offset, size)),
+                name,
+            ));
         }
         let disk = self.disk.unwrap();
         let device = format!(r"\\.\PhysicalDrive{disk}");
@@ -157,10 +164,13 @@ impl SourceArgs {
         if self.broker {
             // The broker hands over a handle to this one partition, so the
             // filesystem starts at offset 0 and there is nothing to parse.
-            let handle = broker_open(disk, partition, write)?;
+            let (handle, label) = broker_open(disk, partition, write)?;
             let length = DiskBackend::file_length(&handle)
                 .with_context(|| format!("cannot query {device} partition {partition}"))?;
-            return Ok(Box::new(DiskBackend::from_file(handle, 0, length, write)));
+            return Ok((
+                Box::new(DiskBackend::from_file(handle, 0, length, write)),
+                label,
+            ));
         }
         let length = DiskBackend::device_length(&device)
             .with_context(|| format!("cannot query {device} (are you an administrator?)"))?;
@@ -174,7 +184,8 @@ impl SourceArgs {
             .with_context(|| format!("{device} has no partition {partition} ({kind:?})"))?;
         let raw = DiskBackend::open(&device, part.offset, part.size, write, write)
             .with_context(|| format!("cannot open partition {partition} of {device}"))?;
-        Ok(Box::new(raw))
+        let name = (!part.name.is_empty()).then(|| part.name.clone());
+        Ok((Box::new(raw), name))
     }
 
     fn describe(&self) -> String {
@@ -248,8 +259,9 @@ fn main() -> Result<()> {
 }
 
 /// Ask the privileged broker for a handle to one partition of a disk.  The
-/// reply carries the handle's value inside this process.
-fn broker_open(disk: u32, partition: u32, write: bool) -> Result<std::fs::File> {
+/// reply carries the handle's value inside this process, plus the label
+/// Explorer should show (ext label, else GPT partition name) as hex.
+fn broker_open(disk: u32, partition: u32, write: bool) -> Result<(std::fs::File, Option<String>)> {
     use std::io::{Read, Write};
     use std::os::windows::io::{FromRawHandle, RawHandle};
 
@@ -279,18 +291,32 @@ fn broker_open(disk: u32, partition: u32, write: bool) -> Result<std::fs::File> 
     let Some(rest) = reply.strip_prefix("OK ") else {
         bail!("broker refused: {reply}");
     };
-    let value: usize = rest
-        .split_whitespace()
+    let mut tokens = rest.split_whitespace();
+    let value: usize = tokens
         .next()
         .and_then(|v| v.parse().ok())
         .context("malformed broker reply")?;
+    // Reply tokens: <handle> <length> <uuid> <label-as-hex|->.  The label
+    // is absent from older brokers; treat that as no fallback name.
+    let label = tokens.nth(2).filter(|t| *t != "-").and_then(|hex| {
+        let bytes: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+            .collect();
+        bytes
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .filter(|s| !s.is_empty())
+    });
     // SAFETY: the broker duplicated this handle into our process and told us
     // its value; nothing else in the process owns it.
-    Ok(unsafe { std::fs::File::from_raw_handle(value as RawHandle) })
+    Ok((
+        unsafe { std::fs::File::from_raw_handle(value as RawHandle) },
+        label,
+    ))
 }
 
 fn cmd_info(args: &SourceArgs) -> Result<()> {
-    let mut backend = args.open(false)?;
+    let (mut backend, _) = args.open(false)?;
     let sb = superblock::read_superblock(backend.as_mut())
         .with_context(|| format!("cannot read a superblock from {}", args.describe()))?;
     print_superblock(&sb, backend.size());
@@ -508,7 +534,7 @@ fn cmd_mount(
     permissions: bool,
 ) -> Result<()> {
     ensure_winfsp_dll()?;
-    let mut backend = source.open(!read_only)?;
+    let (mut backend, fallback_label) = source.open(!read_only)?;
     // EXT4WIN_STATS=<seconds> prints what Windows asks for and what reaches the
     // device every that many seconds, to find out why a workload is slow.
     let stats = std::env::var("EXT4WIN_STATS")
@@ -549,6 +575,12 @@ fn cmd_mount(
     let journaling = fs.journaling();
     let sb = fs.superblock().clone();
     let mut driver = Driver::new(fs, hide_dotfiles, uid, gid);
+    // Explorer shows "Local Disk" for an empty volume label.  When the
+    // filesystem has no ext label, present the partition name instead
+    // (the GPT name the broker/tray found); the filesystem is untouched.
+    if sb.volume_name.is_empty() {
+        driver.set_volume_label(fallback_label);
+    }
     driver.set_mount_point(mountpoint);
     driver.load_fstab();
     if permissions {
@@ -593,6 +625,15 @@ fn cmd_mount(
     host.mount(mountpoint)
         .with_context(|| format!("cannot mount on {mountpoint}"))?;
 
+    // Mark the drive with our icon in Explorer (best-effort; the mount
+    // itself does not depend on it).
+    let icon_letter = drive_letter(mountpoint);
+    if let Some(letter) = icon_letter {
+        if let Err(e) = apply_drive_icon(letter) {
+            tracing::warn!("drive icon not applied: {e:#}");
+        }
+    }
+
     if let Err(e) = control::serve(shared_fs, mountpoint_root(mountpoint)) {
         tracing::warn!("hard links will not be available: {e:#}");
     }
@@ -608,6 +649,9 @@ fn cmd_mount(
     let _ = stop.recv();
     host.stop();
     host.unmount();
+    if let Some(letter) = icon_letter {
+        remove_drive_icon(letter);
+    }
     println!("unmounted {}", source.describe());
     Ok(())
 }
@@ -881,6 +925,495 @@ fn registry_string(subkey: &str, value: &str) -> Option<String> {
     )
 }
 
+// ---- Explorer drive icon ---------------------------------------------------
+//
+// Explorer shows a generic drive glyph for every mount.  To mark ours as
+// ext4 we take the system's own drive icon at mount time (extracted from
+// C:\ on this machine, so no Microsoft artwork is shipped or redistributed),
+// composite a small penguin badge onto its lower-right corner, and point
+// Explorer's per-user DriveIcons entry for the letter at the result.  The
+// badge is drawn here from primitive shapes — a generic penguin silhouette,
+// not the copyrighted Tux illustration.  Everything is best-effort: any
+// failure just leaves the default icon in place.
+
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The drive letter of a mountpoint like `L:` or `L:\`, uppercased.
+fn drive_letter(mountpoint: &str) -> Option<char> {
+    let b = mountpoint.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        .then(|| (b[0] as char).to_ascii_uppercase())
+}
+
+fn drive_icon_path(letter: char) -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| {
+        PathBuf::from(d)
+            .join("ext4win")
+            .join(format!("drive-{letter}.ico"))
+    })
+}
+
+const DRIVE_ICONS_KEY: &str = r"Software\Classes\Applications\Explorer.exe\Drives";
+
+/// Point Explorer at our generated icon for `letter`.  Existing Explorer
+/// windows keep their cached icon; new ones pick this up.
+fn apply_drive_icon(letter: char) -> Result<()> {
+    let path = drive_icon_path(letter).context("LOCALAPPDATA is not set")?;
+    let ico = build_drive_icon().context("cannot extract the system drive icon")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, &ico).with_context(|| format!("cannot write {}", path.display()))?;
+    set_default_icon(letter, &path)
+}
+
+fn set_default_icon(letter: char, path: &Path) -> Result<()> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_SZ,
+    };
+
+    let subkey = wide_nul(&format!(r"{DRIVE_ICONS_KEY}\{letter}\DefaultIcon"));
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: valid key name and out pointer.
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            KEY_SET_VALUE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        bail!("cannot create the DriveIcons key (error {rc})");
+    }
+    let text = wide_nul(&path.to_string_lossy());
+    // SAFETY: valid handle/data; a null value name sets the (Default) value.
+    let rc = unsafe {
+        RegSetValueExW(
+            hkey,
+            std::ptr::null(),
+            0,
+            REG_SZ,
+            text.as_ptr().cast(),
+            (text.len() * 2) as u32,
+        )
+    };
+    // SAFETY: ours.
+    unsafe { RegCloseKey(hkey) };
+    if rc != 0 {
+        bail!("cannot set the drive icon (error {rc})");
+    }
+    Ok(())
+}
+
+/// Remove our DriveIcons entry for `letter`, but only if it still points at
+/// the icon we generated (the user may have set their own since).
+fn remove_drive_icon(letter: char) {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_ALL_ACCESS, KEY_READ,
+    };
+
+    let Some(path) = drive_icon_path(letter) else {
+        return;
+    };
+    let subkey = wide_nul(&format!(r"{DRIVE_ICONS_KEY}\{letter}\DefaultIcon"));
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: valid key name and out pointer.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+        return;
+    }
+    let mut size = 0u32;
+    // SAFETY: size query with a null buffer; null name reads the (Default) value.
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    let mut buf = vec![0u16; (size as usize) / 2 + 1];
+    let mut written = (buf.len() * 2) as u32;
+    let rc = if rc == 0 && size > 0 {
+        // SAFETY: buffer sized by the query.
+        unsafe {
+            RegQueryValueExW(
+                hkey,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut written,
+            )
+        }
+    } else {
+        rc
+    };
+    // SAFETY: ours.
+    unsafe { RegCloseKey(hkey) };
+    if rc != 0 {
+        return;
+    }
+    let current = String::from_utf16_lossy(&buf)
+        .trim_end_matches('\0')
+        .to_string();
+    if !current.eq_ignore_ascii_case(&path.to_string_lossy()) {
+        return;
+    }
+    let parent = wide_nul(&format!(r"{DRIVE_ICONS_KEY}\{letter}"));
+    // SAFETY: valid key name.
+    unsafe { RegDeleteKeyExW(HKEY_CURRENT_USER, parent.as_ptr(), KEY_ALL_ACCESS, 0) };
+}
+
+/// Build a multi-size .ico: the system drive icon with our badge composited
+/// at each size.  BGRA pixels, top-down.
+fn build_drive_icon() -> Option<Vec<u8>> {
+    let large = extract_system_drive_icon(false)?;
+    let small = extract_system_drive_icon(true);
+    let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
+    for size in [16u32, 32, 48, 256] {
+        let src = if size <= 16 {
+            small.as_ref().unwrap_or(&large)
+        } else {
+            &large
+        };
+        let mut img = resize_bgra(src, size, size);
+        composite_badge(&mut img, size, size);
+        entries.push((size, img));
+    }
+    Some(write_ico(&entries))
+}
+
+/// The system drive icon (as Explorer shows it for a fixed disk), extracted
+/// from C:\ so a stale registry entry for our own letter cannot feed back.
+type BgraImage = (u32, u32, Vec<u8>);
+
+fn extract_system_drive_icon(small: bool) -> Option<BgraImage> {
+    use windows_sys::Win32::UI::Shell::{
+        SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
+
+    let path = wide_nul(r"C:\");
+    let mut fi: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    let flags = SHGFI_ICON
+        | if small {
+            SHGFI_SMALLICON
+        } else {
+            SHGFI_LARGEICON
+        };
+    // SAFETY: valid path/buffer; the returned HICON is ours to destroy.
+    let ok = unsafe {
+        SHGetFileInfoW(
+            path.as_ptr(),
+            0,
+            &mut fi,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            flags,
+        )
+    };
+    if ok == 0 || fi.hIcon.is_null() {
+        return None;
+    }
+    let img = icon_to_bgra(fi.hIcon);
+    // SAFETY: ours from SHGetFileInfoW.
+    unsafe { DestroyIcon(fi.hIcon) };
+    img
+}
+
+/// Copy an HICON's color bitmap into a top-down BGRA buffer.
+fn icon_to_bgra(hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON) -> Option<BgraImage> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+
+    let mut info: ICONINFO = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out pointer.
+    if unsafe { GetIconInfo(hicon, &mut info) } == 0 {
+        return None;
+    }
+    let (hbm_color, hbm_mask) = (info.hbmColor, info.hbmMask);
+    let result = (|| {
+        let mut bm: BITMAP = unsafe { std::mem::zeroed() };
+        // SAFETY: valid buffer for the object's size.
+        if unsafe {
+            GetObjectW(
+                hbm_color,
+                std::mem::size_of::<BITMAP>() as i32,
+                &mut bm as *mut BITMAP as *mut std::ffi::c_void,
+            )
+        } == 0
+        {
+            return None;
+        }
+        let (w, h) = (bm.bmWidth as u32, bm.bmHeight as u32);
+        if w == 0 || h == 0 || w > 1024 || h > 1024 {
+            return None;
+        }
+        // SAFETY: a null DC means "compatible with the screen".
+        let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+        if dc.is_null() {
+            return None;
+        }
+        let get_bits = |bitmap: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+                        bit_count: u16,
+                        buf: &mut [u8]|
+         -> bool {
+            let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: bit_count,
+                biCompression: 0,
+                ..unsafe { std::mem::zeroed() }
+            };
+            // SAFETY: buffers sized above; top-down DIB.
+            let lines = unsafe {
+                GetDIBits(
+                    dc,
+                    bitmap,
+                    0,
+                    h,
+                    buf.as_mut_ptr().cast(),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            lines == h as i32
+        };
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let ok = get_bits(hbm_color, 32, &mut pixels);
+        if ok && pixels.iter().skip(3).step_by(4).all(|&a| a == 0) {
+            // No alpha channel (older-style icon): derive it from the mask
+            // (1 = transparent).  Rows are padded to 32 bits.
+            let stride = (w.div_ceil(32) * 4) as usize;
+            let mut mask = vec![0u8; stride * h as usize];
+            if get_bits(hbm_mask, 1, &mut mask) {
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let bit = (mask[y * stride + x / 8] >> (7 - (x % 8))) & 1;
+                        pixels[(y * w as usize + x) * 4 + 3] = if bit == 1 { 0 } else { 255 };
+                    }
+                }
+            }
+        }
+        // SAFETY: ours from CreateCompatibleDC.
+        unsafe { DeleteDC(dc) };
+        ok.then_some((w, h, pixels))
+    })();
+    for bmp in [hbm_color, hbm_mask] {
+        if !bmp.is_null() {
+            // SAFETY: ours from GetIconInfo.
+            unsafe { DeleteObject(bmp as HANDLE) };
+        }
+    }
+    result
+}
+
+/// Bilinear resize of a top-down BGRA buffer.
+fn resize_bgra(src: &BgraImage, dw: u32, dh: u32) -> Vec<u8> {
+    let (sw, sh, pixels) = src;
+    let (sw, sh) = (*sw as usize, *sh as usize);
+    if sw == dw as usize && sh == dh as usize {
+        return pixels.clone();
+    }
+    let at = |x: usize, y: usize| -> [f32; 4] {
+        let i = (y * sw + x) * 4;
+        [
+            pixels[i] as f32,
+            pixels[i + 1] as f32,
+            pixels[i + 2] as f32,
+            pixels[i + 3] as f32,
+        ]
+    };
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    for dy in 0..dh as usize {
+        let fy = ((dy as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let ty = fy - y0 as f32;
+        for dx in 0..dw as usize {
+            let fx = ((dx as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let tx = fx - x0 as f32;
+            let mut acc = [0f32; 4];
+            for (cx, cy, wgt) in [
+                (x0, y0, (1.0 - tx) * (1.0 - ty)),
+                (x1, y0, tx * (1.0 - ty)),
+                (x0, y1, (1.0 - tx) * ty),
+                (x1, y1, tx * ty),
+            ] {
+                let c = at(cx, cy);
+                for ch in 0..4 {
+                    acc[ch] += c[ch] * wgt;
+                }
+            }
+            let i = (dy * dw as usize + dx) * 4;
+            for ch in 0..4 {
+                out[i + ch] = acc[ch].round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn in_ellipse(x: f32, y: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> bool {
+    rx > 0.0 && ry > 0.0 && ((x - cx) / rx).powi(2) + ((y - cy) / ry).powi(2) <= 1.0
+}
+
+fn in_triangle(x: f32, y: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
+    let sign = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| {
+        (p.0 - r.0) * (q.1 - r.1) - (q.0 - r.0) * (p.1 - r.1)
+    };
+    let d1 = sign((x, y), a, b);
+    let d2 = sign((x, y), b, c);
+    let d3 = sign((x, y), c, a);
+    let neg = (d1 < 0.0) || (d2 < 0.0) || (d3 < 0.0);
+    let pos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0);
+    !(neg && pos)
+}
+
+/// Composite the ext4 badge (green disc, white ring, simple penguin) onto
+/// the lower-right corner of a top-down BGRA buffer.
+fn composite_badge(pixels: &mut [u8], w: u32, h: u32) {
+    // BGRA channel order as stored.
+    const GREEN: [u8; 3] = [0x4F, 0x9E, 0x2E]; // #2E9E4F
+    const WHITE: [u8; 3] = [255, 255, 255];
+    const BLACK: [u8; 3] = [39, 24, 17]; // #111827
+    const ORANGE: [u8; 3] = [22, 115, 249]; // #F97316
+
+    let (w, h) = (w as f32, h as f32);
+    let cx = w * 0.74;
+    let cy = h * 0.74;
+    let r = w.min(h) * 0.27;
+    if r < 1.5 {
+        return;
+    }
+    let set = |pixels: &mut [u8], i: usize, c: [u8; 3]| {
+        pixels[i] = c[0];
+        pixels[i + 1] = c[1];
+        pixels[i + 2] = c[2];
+        pixels[i + 3] = 255;
+    };
+    for y in 0..h as u32 {
+        for x in 0..w as u32 {
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            if d > r {
+                continue;
+            }
+            let i = ((y * w as u32 + x) * 4) as usize;
+            // Ring, then green disc; soften the outer edge by one pixel.
+            let mut color = if d > r * 0.86 { WHITE } else { GREEN };
+            if in_ellipse(px, py, cx - 0.24 * r, cy + 0.55 * r, 0.17 * r, 0.09 * r)
+                || in_ellipse(px, py, cx + 0.24 * r, cy + 0.55 * r, 0.17 * r, 0.09 * r)
+            {
+                color = ORANGE; // feet
+            }
+            if in_ellipse(px, py, cx, cy + 0.03 * r, 0.47 * r, 0.61 * r) {
+                color = BLACK; // body
+            }
+            if in_ellipse(px, py, cx, cy + 0.20 * r, 0.27 * r, 0.40 * r) {
+                color = WHITE; // belly
+            }
+            let eye = |ex: f32| in_ellipse(px, py, ex, cy - 0.24 * r, 0.10 * r, 0.14 * r);
+            if eye(cx - 0.17 * r) || eye(cx + 0.17 * r) {
+                color = WHITE;
+            }
+            if r >= 14.0 {
+                let pupil = |ex: f32| in_ellipse(px, py, ex, cy - 0.22 * r, 0.05 * r, 0.08 * r);
+                if pupil(cx - 0.17 * r) || pupil(cx + 0.17 * r) {
+                    color = BLACK;
+                }
+            }
+            if in_triangle(
+                px,
+                py,
+                (cx - 0.15 * r, cy - 0.14 * r),
+                (cx + 0.15 * r, cy - 0.14 * r),
+                (cx, cy + 0.03 * r),
+            ) {
+                color = ORANGE; // beak
+            }
+            if d > r - 1.0 {
+                // Blend the disc edge with what was there.
+                let t = ((r - d) + 0.5).clamp(0.0, 1.0);
+                for ch in 0..3 {
+                    let old = pixels[i + ch] as f32;
+                    pixels[i + ch] = (color[ch] as f32 * t + old * (1.0 - t)).round() as u8;
+                }
+                pixels[i + 3] = (255.0 * t + pixels[i + 3] as f32 * (1.0 - t)).round() as u8;
+            } else {
+                set(pixels, i, color);
+            }
+        }
+    }
+}
+
+/// Serialize top-down BGRA images as a .ico file (BITMAP entries + AND mask).
+fn write_ico(entries: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // type: icon
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * entries.len();
+    let mut images = Vec::new();
+    for (size, pixels) in entries {
+        let size = *size;
+        let byte = if size >= 256 { 0 } else { size as u8 };
+        out.push(byte);
+        out.push(byte);
+        out.push(0); // palette colors
+        out.push(0); // reserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // planes
+        out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        let xor_len = (size * size * 4) as usize;
+        let and_row = (size.div_ceil(32) * 4) as usize;
+        let and_len = and_row * size as usize;
+        out.extend_from_slice(&((xor_len + and_len) as u32).to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += 40 + xor_len + and_len;
+
+        let mut img = Vec::with_capacity(40 + xor_len + and_len);
+        img.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER size
+        img.extend_from_slice(&(size as i32).to_le_bytes());
+        img.extend_from_slice(&((size * 2) as i32).to_le_bytes()); // XOR + AND
+        img.extend_from_slice(&1u16.to_le_bytes());
+        img.extend_from_slice(&32u16.to_le_bytes());
+        img.extend_from_slice(&0u32.to_le_bytes()); // compression
+        img.extend_from_slice(&((xor_len + and_len) as u32).to_le_bytes());
+        img.extend_from_slice(&[0u8; 16]); // resolution + palette counts
+                                           // XOR mask is bottom-up.
+        for row in (0..size).rev() {
+            let start = (row * size * 4) as usize;
+            img.extend_from_slice(&pixels[start..start + (size * 4) as usize]);
+        }
+        img.extend_from_slice(&vec![0u8; and_len]);
+        images.push(img);
+    }
+    for img in images {
+        out.extend_from_slice(&img);
+    }
+    out
+}
+
 /// The mount point as a path prefix: `X:` for a drive letter, the directory
 /// otherwise.
 fn mountpoint_root(mountpoint: &str) -> String {
@@ -905,4 +1438,55 @@ fn _assert_send_sync() {
     check::<Mutex<Fs>>();
     check::<PathBuf>();
     check::<&Path>();
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    fn px(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * w + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
+    #[test]
+    fn badge_covers_lower_right_and_leaves_rest() {
+        let (w, h) = (64u32, 64u32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        composite_badge(&mut buf, w, h);
+        // Center of the badge is the penguin's white belly.
+        let cx = (w as f32 * 0.74) as u32;
+        let cy = (h as f32 * 0.74) as u32;
+        assert_eq!(px(&buf, w, cx, cy + 4), [255, 255, 255, 255]);
+        // Upper-left of the badge is the black body.
+        assert_eq!(px(&buf, w, cx, cy - 8), [39, 24, 17, 255]);
+        // Far corner untouched (still transparent).
+        assert_eq!(px(&buf, w, 2, 2), [0, 0, 0, 0]);
+        // Badge edge is opaque.
+        assert_eq!(px(&buf, w, cx + 14, cy)[3], 255);
+    }
+
+    #[test]
+    fn resize_and_ico_shapes() {
+        let src: BgraImage = (
+            2,
+            2,
+            vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+            ],
+        );
+        let out = resize_bgra(&src, 4, 4);
+        assert_eq!(out.len(), 4 * 4 * 4);
+        assert_eq!(resize_bgra(&src, 2, 2), src.2);
+
+        let ico = write_ico(&[(16, vec![0u8; 16 * 16 * 4]), (32, vec![0u8; 32 * 32 * 4])]);
+        assert_eq!(u16::from_le_bytes(ico[2..4].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(ico[4..6].try_into().unwrap()), 2);
+        assert_eq!(ico[6], 16);
+        assert_eq!(ico[6 + 16], 32);
+        // First image starts right after the directory (offset is the last
+        // field of an ICONDIRENTRY, at +12).
+        let off = u32::from_le_bytes(ico[6 + 12..6 + 16].try_into().unwrap());
+        assert_eq!(off, 6 + 32);
+    }
 }

@@ -133,7 +133,10 @@ The UUID is shown by `ext4win info --disk N --partition P --broker`, and in the
 broker's refusal message.  A `LIST` request enumerates every ext partition
 (disk, partition, size, UUID, label, trusted, GPT partition name, disk model)
 for the tray app; it grants no
-handle and skips the system disk.  Every grant and refusal is written to the Windows
+handle and skips the system disk.  `OPEN` replies also carry the presented
+label (the ext volume label, or the GPT partition name when the filesystem
+has none), which is what Explorer shows for the drive instead of a bare
+"Local Disk".  Every grant and refusal is written to the Windows
 Application event log (source `ext4win-broker`).
 `installer/test-broker.ps1` tests all of this against a virtual disk.
 
@@ -200,6 +203,13 @@ the mounts it starts go through the broker like the CLI does:
   `%LOCALAPPDATA%\ext4win\mounts.ini` (image mounts by path), with their
   letter and read-only choice. Disk numbers are kept only as a hint, so a
   stick that lands on a different disk number still mounts.
+* In Explorer the drive shows its ext label — or its GPT partition name
+  when the filesystem has none, instead of a bare "Local Disk" — and the
+  system's own drive icon with a small penguin badge in the corner, so
+  ext4 mounts are recognisable at a glance. The icon is composited at
+  mount time from the system drive icon on that machine (nothing of
+  Microsoft's is shipped) and the badge is removed again on unmount;
+  already-open Explorer windows pick the icon up on refresh.
 
 Tick **Start tray at logon** in the menu (an `HKCU\…\Run` entry for the
 current user; the installer never sets it, because it runs elevated and a
