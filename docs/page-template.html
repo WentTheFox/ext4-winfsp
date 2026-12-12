@@ -3,41 +3,75 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>$title$</title>
 <meta name="description" content="A user-mode read/write ext4 driver for Windows, built on WinFsp. Mount ext4 partitions and images as drive letters, with a tray app that restores them at logon.">
 <link rel="icon" href="favicon.ico">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/github-markdown-css@5/github-markdown-light.min.css">
+<link id="md-light" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/github-markdown-css@5/github-markdown-light.min.css">
+<link id="md-dark" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/github-markdown-css@5/github-markdown-dark.min.css" disabled>
+<script>
+  // Resolve the theme before first paint: the stored choice if there is
+  // one, otherwise the system preference. The toggle below re-applies it.
+  (function () {
+    try {
+      var t = localStorage.getItem("ext4-winfsp-theme");
+      if (!t) t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      document.documentElement.dataset.theme = t;
+      document.getElementById("md-dark").disabled = t !== "dark";
+      document.getElementById("md-light").disabled = t === "dark";
+    } catch (e) { /* fall back to the light stylesheet */ }
+  })();
+</script>
 <style>
-  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: #f6f8fa; color: #1f2328; }
+  :root {
+    --bg: #f6f8fa; --card: #ffffff; --card-border: #d1d9e0;
+    --text: #1f2328; --muted: #59636e; --link: #0969da;
+  }
+  :root[data-theme="dark"] {
+    --bg: #0d1117; --card: #0d1117; --card-border: #30363d;
+    --text: #e6edf3; --muted: #9198a1; --link: #4493f8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0d1117; --card: #0d1117; --card-border: #30363d;
+      --text: #e6edf3; --muted: #9198a1; --link: #4493f8;
+    }
+  }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
   header.site {
     background: linear-gradient(135deg, #12291a 0%, #1e3324 55%, #2e5c3a 100%);
     color: #eafff1; padding: 2.5rem 1rem 2rem; text-align: center;
   }
   header.site h1 { margin: 0 0 .4rem; font-size: 2.4rem; letter-spacing: .01em; }
   header.site p.tagline { margin: 0 auto 1.4rem; max-width: 42rem; font-size: 1.1rem; color: #bfe6cb; }
-  header.site .buttons a {
+  header.site .buttons a, header.site .buttons button {
     display: inline-block; margin: .25rem; padding: .6rem 1.2rem; border-radius: 8px;
-    text-decoration: none; font-weight: 600;
+    text-decoration: none; font-weight: 600; font-size: 1rem; font-family: inherit;
   }
   header.site .buttons a.primary { background: #2e9e4f; color: #fff; }
   header.site .buttons a.primary:hover { background: #35b25a; }
   header.site .buttons a.ghost { border: 1px solid #6fae82; color: #dff5e6; }
   header.site .buttons a.ghost:hover { background: rgba(255,255,255,.08); }
+  header.site .buttons button.theme-toggle {
+    background: transparent; border: 1px solid #6fae82; color: #dff5e6; cursor: pointer;
+  }
+  header.site .buttons button.theme-toggle:hover { background: rgba(255,255,255,.08); }
   main { max-width: 920px; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
-  .markdown-body { background: #fff; border: 1px solid #d1d9e0; border-radius: 12px; padding: 2rem clamp(1rem, 4vw, 2.5rem); }
+  .markdown-body { background: var(--card); color: var(--text); border: 1px solid var(--card-border); border-radius: 12px; padding: 2rem clamp(1rem, 4vw, 2.5rem); }
   .markdown-body img { max-width: 100%; height: auto; }
-  footer.site { text-align: center; color: #59636e; font-size: .9rem; padding: 1.5rem 1rem 2.5rem; }
-  footer.site a { color: #0969da; }
+  footer.site { text-align: center; color: var(--muted); font-size: .9rem; padding: 1.5rem 1rem 2.5rem; }
+  footer.site a { color: var(--link); }
 </style>
 </head>
 <body>
 <header class="site">
-  <h1>ext4win</h1>
-  <p class="tagline">A user-mode read/write ext4 driver for Windows. Give an ext4 partition
-     (or image file) a real drive letter — no admin rights needed to mount, thanks to the broker service.</p>
+  <h1>ext4-winfsp</h1>
+  <p class="tagline">A user-mode read/write ext4 driver for Windows. Mount an ext4 partition
+     (or image file) as a drive letter, without admin rights for the mount itself.</p>
   <div class="buttons">
     <a class="primary" href="https://github.com/WentTheFox/ext4-winfsp/releases/latest">Download installer</a>
     <a class="ghost" href="https://github.com/WentTheFox/ext4-winfsp">GitHub repository</a>
+    <button type="button" class="theme-toggle" id="theme-toggle" aria-pressed="false">Dark mode</button>
   </div>
 </header>
 
@@ -48,9 +82,43 @@ $body$
 </main>
 
 <footer class="site">
-  ext4win is GPL-3.0. This page is built from the project
+  ext4-winfsp is GPL-3.0. This page is built from the project
   <a href="https://github.com/WentTheFox/ext4-winfsp/blob/main/README.md">README</a>
   at deploy time, so the documentation is always current.
 </footer>
+
+<script>
+  (function () {
+    var btn = document.getElementById("theme-toggle");
+    var darkMq = matchMedia("(prefers-color-scheme: dark)");
+    function stored() {
+      try { return localStorage.getItem("ext4-winfsp-theme"); } catch (e) { return null; }
+    }
+    function current() {
+      return document.documentElement.dataset.theme ||
+             (darkMq.matches ? "dark" : "light");
+    }
+    function apply(t, persist) {
+      var dark = t === "dark";
+      document.documentElement.dataset.theme = t;
+      document.getElementById("md-dark").disabled = !dark;
+      document.getElementById("md-light").disabled = dark;
+      btn.textContent = dark ? "Light mode" : "Dark mode";
+      btn.setAttribute("aria-pressed", String(dark));
+      if (persist) {
+        try { localStorage.setItem("ext4-winfsp-theme", t); } catch (e) { /* private mode */ }
+      }
+    }
+    apply(current(), false);
+    btn.addEventListener("click", function () {
+      apply(current() === "dark" ? "light" : "dark", true);
+    });
+    if (darkMq.addEventListener) {
+      darkMq.addEventListener("change", function (e) {
+        if (!stored()) apply(e.matches ? "dark" : "light", false);
+      });
+    }
+  })();
+</script>
 </body>
 </html>
