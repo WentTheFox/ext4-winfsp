@@ -1077,9 +1077,7 @@ fn set_default_icon(letter: char, path: &Path) -> Result<()> {
 /// Remove our DriveIcons entry for `letter`, but only if it still points at
 /// the icon we generated (the user may have set their own since).
 fn remove_drive_icon(letter: char) {
-    use windows_sys::Win32::System::Registry::{
-        RegDeleteKeyExW, HKEY_CURRENT_USER, KEY_ALL_ACCESS,
-    };
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyExW, HKEY_CURRENT_USER, KEY_SET_VALUE};
 
     let Some(path) = drive_icon_path(letter) else {
         return;
@@ -1092,7 +1090,8 @@ fn remove_drive_icon(letter: char) {
     }
     let parent = wide_nul(&format!(r"{DRIVE_ICONS_KEY}\{letter}"));
     // SAFETY: valid key name.
-    unsafe { RegDeleteKeyExW(HKEY_CURRENT_USER, parent.as_ptr(), KEY_ALL_ACCESS, 0) };
+    // RegDeleteKeyExW requires KEY_SET_VALUE for samDesired on modern Windows.
+    unsafe { RegDeleteKeyExW(HKEY_CURRENT_USER, parent.as_ptr(), KEY_SET_VALUE, 0) };
 }
 
 /// Build a multi-size .ico: the system drive icon with our badge composited
