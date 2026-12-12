@@ -74,6 +74,7 @@ jobs:
         run: |
           sha256sum --check ext4-winfsp-setup-*.exe.sha256
           v="${{ steps.meta.outputs.tag }}"
+          v="${v#ext4-winfsp-v}"   # release-please tags: ext4-winfsp-vX.Y.Z
           v="${v#v}"
           ls "ext4-winfsp-setup-$v.exe" || { echo "::error::the CI artifact is not ext4-winfsp-setup-$v.exe"; ls; exit 1; }
 
