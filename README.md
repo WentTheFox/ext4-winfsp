@@ -211,7 +211,10 @@ mounts read-only at logon with a balloon tip naming the
 `ext4win-broker trust <uuid>` command. Clicking such a volume in the menu
 instead asks for administrator approval to trust it (the same command,
 elevated), then mounts it read/write; declining offers read-only
-explicitly — a manual pick is never silently downgraded. Per-volume
+explicitly — a manual pick is never silently downgraded. Unmounting a
+remembered volume (from the menu, or with `ext4win unmount`) keeps it
+unmounted for the rest of the tray session; the next logon restores it
+again if its autostart is still ticked. Per-volume
 **Start automatically at logon** (menu: *Remembered volumes*) and
 **Forget this volume** control the list; forgetting does not unmount.
 

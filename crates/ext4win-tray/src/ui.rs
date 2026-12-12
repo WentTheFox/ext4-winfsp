@@ -7,7 +7,7 @@
 //! work done "just in case" is the scan when the menu is built — it is
 //! triggered by the click that opens the menu.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -77,6 +77,13 @@ enum SpawnSpec {
 }
 
 impl SpawnSpec {
+    fn profile_key(&self) -> String {
+        match self {
+            SpawnSpec::Disk { uuid, .. } => format!("disk:{uuid}"),
+            SpawnSpec::Image { path } => format!("image:{}", path.display()),
+        }
+    }
+
     fn args(&self, letter: char, read_only: bool) -> Vec<String> {
         let mut args = vec!["mount".to_string()];
         match self {
@@ -161,10 +168,7 @@ struct Child {
 
 impl Child {
     fn profile_key(&self) -> Option<String> {
-        match &self.spec {
-            SpawnSpec::Disk { uuid, .. } => Some(format!("disk:{uuid}")),
-            SpawnSpec::Image { path } => Some(format!("image:{}", path.display())),
-        }
+        Some(self.spec.profile_key())
     }
 }
 
@@ -223,6 +227,13 @@ struct App {
     /// mount resumes at the next scan.  (A device-change rescan while the
     /// UAC prompt is still up must not consume it early.)
     trust_ready: bool,
+    /// Profiles the user explicitly unmounted in this tray session.  A
+    /// WinFsp unmount looks like a volume removal to `WM_DEVICECHANGE`, and
+    /// the rescan that follows must not immediately undo the unmount by
+    /// restoring the autostart profile.  Cleared by a manual mount (or by
+    /// re-enabling the profile's autostart); a tray restart starts clean,
+    /// which is the "mount at logon" the profile actually asked for.
+    autostart_suppressed: HashSet<String>,
 }
 
 /// A mount the user asked for read/write that first needs trust.
@@ -250,6 +261,7 @@ impl App {
             balloon_at: HashMap::new(),
             pending_trust: None,
             trust_ready: false,
+            autostart_suppressed: HashSet::new(),
         }
     }
 
@@ -339,7 +351,10 @@ impl App {
             parts.push(format!("{}: {} ({mode})", c.letter, c.label));
         }
         for p in &self.profiles {
-            if !p.autostart || self.child_for_key(&p.key()).is_some() {
+            if !p.autostart
+                || self.autostart_suppressed.contains(&p.key())
+                || self.child_for_key(&p.key()).is_some()
+            {
                 continue;
             }
             if let Source::Disk { .. } = &p.source {
@@ -439,7 +454,10 @@ impl App {
     fn restore_autostart_mounts(&mut self) {
         let profiles: Vec<Profile> = self.profiles.clone();
         for profile in &profiles {
-            if !profile.autostart || self.child_for_key(&profile.key()).is_some() {
+            if !profile.autostart
+                || self.autostart_suppressed.contains(&profile.key())
+                || self.child_for_key(&profile.key()).is_some()
+            {
                 continue;
             }
             match &profile.source {
@@ -730,6 +748,10 @@ impl App {
             unsafe { PostMessageW(hwnd as HWND, WM_CHILD_EXIT, pid as usize, 0) };
         });
         if !request.from_autostart {
+            // A manual mount is the user reversing an earlier explicit
+            // unmount; lift its session suppression.
+            self.autostart_suppressed
+                .remove(&request.spec.profile_key());
             // Immediate feedback: the menu has already disappeared by the
             // time anything else can report, and a balloon nobody notices
             // (focus assist, a glance away) must not be the only signal.
@@ -761,6 +783,9 @@ impl App {
     fn unmount_pid(&mut self, pid: u32) {
         if let Some(child) = self.children.iter_mut().find(|c| c.pid == pid) {
             child.unmount_requested = true;
+            if let Some(key) = child.profile_key() {
+                self.autostart_suppressed.insert(key);
+            }
         }
         if let Err(e) =
             mounts::spawn_detached(&self.ext4win, &["unmount".to_string(), pid.to_string()])
@@ -924,7 +949,21 @@ impl App {
                 }
             }
             ChildState::Mounted => {
-                if !child.unmount_requested {
+                // A clean `unmounted ...` exit is somebody's explicit
+                // unmount (ours set the flag above; the CLI's is visible in
+                // the output).  Suppress autostart for the rest of this
+                // session so the device-change rescan it triggers does not
+                // instantly remount the volume.
+                let clean_unmount = code == Some(0)
+                    && child
+                        .output
+                        .lines()
+                        .any(|l| l.trim_start().starts_with("unmounted "));
+                if child.unmount_requested || clean_unmount {
+                    if let Some(key) = child.profile_key() {
+                        self.autostart_suppressed.insert(key);
+                    }
+                } else {
                     config::log_line(&format!(
                         "mount {pid} ({}) exited unexpectedly (code {}):\n{}",
                         child.label,
@@ -1156,15 +1195,11 @@ impl App {
                         false,
                     );
                 }
-                if mountable == 0 {
-                    self.add_disabled(
-                        menu,
-                        if volumes.is_empty() {
-                            "(no ext4 partitions found)"
-                        } else {
-                            "(all detected volumes are mounted)"
-                        },
-                    );
+                if mountable == 0 && volumes.is_empty() {
+                    // When every detected volume is mounted the top section
+                    // already lists them; a disabled placeholder here would
+                    // just repeat that.
+                    self.add_disabled(menu, "(no ext4 partitions found)");
                 }
             }
             (None, Some(error)) => {
@@ -1217,7 +1252,6 @@ impl App {
                 };
                 match mounted {
                     Some((pid, letter, child_state)) => {
-                        self.add_disabled(sub, &format!("({state})"));
                         if child_state == ChildState::Mounted {
                             self.add_action(
                                 sub,
@@ -1229,6 +1263,11 @@ impl App {
                         self.add_action(sub, "Unmount", MenuAction::UnmountPid(pid), false);
                     }
                     None => {
+                        // Only disabled states worth a line of their own;
+                        // plain "not mounted" needs none — Mount now says it.
+                        if state == "waiting for disk…" || state == "image not found" {
+                            self.add_disabled(sub, &format!("({state})"));
+                        }
                         self.add_action(
                             sub,
                             "Mount now",
@@ -1249,11 +1288,11 @@ impl App {
                     MenuAction::ForgetProfile(key),
                     false,
                 );
-                self.add_submenu(
-                    menu,
-                    &format!("{} ({}:) — {state}", profile.display_name(), profile.letter),
-                    sub,
-                );
+                // Just the name.  The mounted section at the top already
+                // shows the letter and mode, and repeating
+                // "name (L:) — mounted on L:" here (plus a disabled copy
+                // inside) was saying one thing three times.
+                self.add_submenu(menu, &profile.display_name(), sub);
             }
         }
 
@@ -1317,14 +1356,21 @@ impl App {
             MenuAction::UnmountPid(pid) => self.unmount_pid(pid),
             MenuAction::MountProfile(key) => self.mount_profile_now(&key),
             MenuAction::ToggleProfileAutostart(key) => {
+                let mut now_on = false;
                 if let Some(p) = self.profiles.iter_mut().find(|p| p.key() == key) {
                     p.autostart = !p.autostart;
+                    now_on = p.autostart;
                 }
                 if let Err(e) = config::save(&self.profiles) {
                     config::log_line(&format!("cannot save mounts.ini: {e}"));
                 }
+                if now_on {
+                    self.autostart_suppressed.remove(&key);
+                    self.start_scan();
+                }
             }
             MenuAction::ForgetProfile(key) => {
+                self.autostart_suppressed.remove(&key);
                 self.profiles.retain(|p| p.key() != key);
                 if let Err(e) = config::save(&self.profiles) {
                     config::log_line(&format!("cannot save mounts.ini: {e}"));
