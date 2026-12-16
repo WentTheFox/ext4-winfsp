@@ -4,17 +4,24 @@ name: Release
 # by release-please (see release-please.yml) from Conventional Commits;
 # this workflow publishes the exact installer that a successful,
 # completed CI run for the tagged commit built and tested, and verifies
-# its checksum and version. Run it again with workflow_dispatch (tag as
-# input) if a release was created with the default GITHUB_TOKEN, which
-# does not trigger workflows.
+# its checksum and version. release-please.yml calls it (workflow_call)
+# right after creating the release, since releases made with the default
+# GITHUB_TOKEN do not trigger the `published` event; it waits for the
+# tagged commit's CI run to finish. Run it by hand (workflow_dispatch,
+# tag as input) to re-attach.
 
 on:
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach the installer to (e.g. v0.2.0)"
+        description: "Release tag to attach the installer to (e.g. ext4-winfsp-v0.2.0)"
         required: true
         type: string
 
@@ -53,18 +60,27 @@ jobs:
           tag="${tag#ext4-winfsp-}"   # release-please prefixes tags with the package name
           [ "v$v" = "$tag" ] || { echo "tag ${{ steps.meta.outputs.tag }} does not match Cargo.toml version $v"; exit 1; }
 
-      - name: Require a successful CI run for this exact commit
+      - name: Wait for the CI run of this exact commit, require success
         id: ci
         run: |
-          run=$(gh run list --workflow ci.yml --commit "${{ steps.meta.outputs.sha }}" --event push \
-                  --json databaseId,status,conclusion \
-                  --jq '[.[] | select(.status == "completed")] | first | "\(.databaseId) \(.conclusion)"')
-          echo "CI run for ${{ steps.meta.outputs.sha }}: ${run:-none}"
-          case "$run" in
-            *" success") echo "id=${run% *}" >> "$GITHUB_OUTPUT" ;;
-            "" | "null null") echo "::error::No completed CI run for this commit. Wait for CI to finish, then re-run this workflow."; exit 1 ;;
-            *) echo "::error::CI did not succeed for $run. Fix it, then re-run this workflow."; exit 1 ;;
-          esac
+          sha="${{ steps.meta.outputs.sha }}"
+          find_run() {
+            gh run list --workflow ci.yml --commit "$sha" --event push \
+              --json databaseId,status,conclusion \
+              --jq 'first | if . == null then "" else "\(.databaseId) \(.status) \(.conclusion)" end'
+          }
+          run=$(find_run)
+          if [ -z "$run" ]; then   # CI for the push may not be registered yet
+            sleep 30
+            run=$(find_run)
+          fi
+          echo "CI run for $sha: ${run:-none}"
+          [ -n "$run" ] || { echo "::error::No CI run for this commit."; exit 1; }
+          id=${run%% *}
+          case "$run" in *" completed "*) ;; *) gh run watch "$id" --exit-status >/dev/null || true ;; esac
+          conclusion=$(gh run view "$id" --json conclusion --jq .conclusion)
+          [ "$conclusion" = success ] || { echo "::error::CI run $id concluded: $conclusion"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
 
       - name: Download the installer CI built and tested
         run: gh run download "${{ steps.ci.outputs.id }}" --name ext4-winfsp-setup --dir dist

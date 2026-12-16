@@ -3,12 +3,12 @@ name: Release Please
 # Maintains a release PR from Conventional Commits on main: merging it
 # bumps the workspace version in Cargo.toml, updates CHANGELOG.md, tags,
 # and publishes the GitHub Release. The installer asset is attached by
-# release.yml (which needs a successful CI run for the tagged commit).
+# release.yml, which waits for the CI run of the tagged commit.
 #
 # Releases created with the default GITHUB_TOKEN do not trigger other
-# workflows; set a RELEASE_PLEASE_TOKEN secret (a PAT with contents and
-# pull-requests write) to make the asset attach automatic, or run the
-# "Release" workflow manually with the tag as input.
+# workflows (so release.yml's `release: published` trigger never fires),
+# hence the `attach` job below calls release.yml directly as a reusable
+# workflow. No PAT is needed. RELEASE_PLEASE_TOKEN is still honoured if set.
 
 on:
   push:
@@ -22,9 +22,23 @@ permissions:
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.rp.outputs.release_created }}
+      tag_name: ${{ steps.rp.outputs.tag_name }}
     steps:
       - uses: googleapis/release-please-action@v4
+        id: rp
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           config-file: .release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  attach:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
