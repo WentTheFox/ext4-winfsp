@@ -1,129 +1,110 @@
 #!/usr/bin/env python3
-"""Generate ext4-winfsp.ico (and ext4-winfsp-idle.ico) for the tray.
+"""Generate ext4-winfsp.ico (and ext4-winfsp-idle.ico) for the tray / installer.
 
-A hard-disk cylinder on a dark rounded tile: green for the mounted/normal
-state, grey for the idle state (nothing mounted, or a volume is still being
-waited for).  Pure stdlib; run from anywhere:
+The penguin-on-a-disc mark used by the Explorer drive badge and the website,
+drawn antialiased (8x supersampling): green disc with a white ring for the
+mounted/normal state, a desaturated grey one for the idle state.  Sizes
+16/24/32/48 are BMP entries (what the tray loader reads); 256 is PNG for
+shortcuts and Explorer.  Needs Pillow; run from anywhere:
 
     python make-icon.py
 """
+import io
 import struct
 import sys
 from pathlib import Path
 
+from PIL import Image, ImageDraw
+
 HERE = Path(__file__).parent
+SS = 8  # supersampling factor
+
+GREEN = dict(
+    disc=(0x2E, 0x9E, 0x4F), shade=(0x24, 0x7F, 0x3E), ring=(255, 255, 255),
+    body=(0x11, 0x18, 0x27), belly=(255, 255, 255), beak=(0xF9, 0x73, 0x16),
+)
+GREY = dict(
+    disc=(0x8A, 0x8A, 0x8A), shade=(0x6E, 0x6E, 0x6E), ring=(0xE6, 0xE6, 0xE6),
+    body=(0x2B, 0x2B, 0x2B), belly=(0xF2, 0xF2, 0xF2), beak=(0xB0, 0xB0, 0xB0),
+)
 
 
-def lerp(a, b, t):
-    return tuple(int(x + (y - x) * t) for x, y in zip(a, b))
+def render(size, c):
+    n = size * SS
+    img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    cx = cy = n / 2
+    r = n * 0.485
+
+    def ell(x, y, rx, ry, fill):
+        d.ellipse([cx + (x - rx) * r, cy + (y - ry) * r,
+                   cx + (x + rx) * r, cy + (y + ry) * r], fill=fill)
+
+    ell(0, 0, 1, 1, c["ring"])
+    ell(0, 0, 0.88, 0.88, c["disc"])
+    # Soft lower shade for depth.
+    shade = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    ImageDraw.Draw(shade).ellipse(
+        [cx - 0.88 * r, cy - 0.30 * r, cx + 0.88 * r, cy + 1.06 * r], fill=c["shade"])
+    mask = Image.new("L", (n, n), 0)
+    ImageDraw.Draw(mask).ellipse(
+        [cx - 0.88 * r, cy - 0.88 * r, cx + 0.88 * r, cy + 0.88 * r], fill=255)
+    img.paste(shade, (0, 0), Image.composite(shade.getchannel("A"), Image.new("L", (n, n), 0), mask))
+    d = ImageDraw.Draw(img)
+
+    ell(-0.25, 0.62, 0.20, 0.10, c["beak"])   # feet
+    ell(0.25, 0.62, 0.20, 0.10, c["beak"])
+    ell(0, 0.03, 0.50, 0.66, c["body"])       # body
+    ell(0, 0.22, 0.29, 0.43, c["belly"])      # belly
+    for s in (-1, 1):                         # eyes
+        ell(s * 0.18, -0.26, 0.11, 0.15, c["belly"])
+        if size >= 24:
+            ell(s * 0.18, -0.24, 0.05, 0.085, c["body"])
+    d.polygon([(cx - 0.16 * r, cy - 0.14 * r), (cx + 0.16 * r, cy - 0.14 * r),
+               (cx, cy + 0.04 * r)], fill=c["beak"])  # beak
+    return img.resize((size, size), Image.LANCZOS)
 
 
-def inside_tile(px, py, size):
-    """Rounded rectangle covering the whole tile, radius ~size/6."""
-    r = size // 6
-    x, y = px, py
-    if x >= size - 1 - r and y < r:
-        return (x - (size - 1 - r)) ** 2 + (y - r) ** 2 <= r * r
-    if x < r and y < r:
-        return (x - r) ** 2 + (y - r) ** 2 <= r * r
-    if x >= size - 1 - r and y >= size - 1 - r:
-        return (x - (size - 1 - r)) ** 2 + (y - (size - 1 - r)) ** 2 <= r * r
-    if x < r and y >= size - 1 - r:
-        return (x - r) ** 2 + (y - (size - 1 - r)) ** 2 <= r * r
-    return True
-
-
-def ellipse(px, py, cx, cy, rx, ry):
-    return ((px - cx) / rx) ** 2 + ((py - cy) / ry) ** 2 <= 1.0
-
-
-def draw(size, tile, top, body_top, body_bottom, band):
-    """Return rows (top-to-bottom) of (r, g, b, a)."""
-    cx = (size - 1) / 2
-    left = size * 0.19
-    right = size * 0.81
-    rx = (right - left) / 2
-    top_cy = size * 0.30
-    bot_cy = size * 0.68
-    ry = size * 0.13
-    rows = []
-    for py in range(size):
-        row = []
-        for px in range(size):
-            if ellipse(px, py, cx, bot_cy, rx, ry):
-                row.append((*body_bottom, 255))
-            elif left <= px <= right and top_cy <= py <= bot_cy:
-                t = (py - top_cy) / max(1.0, bot_cy - top_cy)
-                near_band = any(
-                    abs(py - size * f) < max(1, size // 16) for f in (0.42, 0.58)
-                )
-                colour = band if near_band else lerp(body_top, body_bottom, t)
-                row.append((*colour, 255))
-            elif ellipse(px, py, cx, top_cy, rx, ry):
-                # A lighter inner ellipse suggests the top face of the disk.
-                if ellipse(px, py, cx, top_cy, rx * 0.62, ry * 0.55):
-                    row.append((*lerp(top, (255, 255, 255), 0.2), 255))
-                else:
-                    row.append((*top, 255))
-            elif inside_tile(px, py, size):
-                row.append((*tile, 255))
-            else:
-                row.append((0, 0, 0, 0))
-        rows.append(row)
-    return rows
-
-
-def ico_image(rows, size):
-    """BITMAPINFOHEADER + BGRA XOR mask (bottom-up) + 1bpp AND mask."""
+def bmp_entry(img):
+    size = img.width
+    px = img.load()
     xor = bytearray()
-    for row in reversed(rows):
-        for r, g, b, a in row:
+    for y in range(size - 1, -1, -1):
+        for x in range(size):
+            r, g, b, a = px[x, y]
             xor += bytes((b, g, r, a))
-    and_row = ((size + 31) // 32) * 4
-    and_mask = bytes(and_row * size)
-    dib = struct.pack(
-        "<IiiHHIIiiII",
-        40, size, size * 2, 1, 32, 0, len(xor) + len(and_mask), 0, 0, 0, 0,
-    )
+    and_mask = bytes(((size + 31) // 32) * 4 * size)
+    dib = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0,
+                      len(xor) + len(and_mask), 0, 0, 0, 0)
     return dib + bytes(xor) + and_mask
 
 
-def write_ico(path, images):
-    """images: list of (size, rows)."""
-    header = struct.pack("<HHH", 0, 1, len(images))
-    offset = len(header) + 16 * len(images)
-    entries = b""
-    payload = b""
-    for size, rows in images:
-        data = ico_image(rows, size)
-        entries += struct.pack(
-            "<BBBBHHII", size if size < 256 else 0, size if size < 256 else 0,
-            0, 0, 1, 32, len(data), offset,
-        )
+def png_entry(img):
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def write_ico(path, palette):
+    entries = []
+    for size in (16, 24, 32, 48):
+        entries.append((size, bmp_entry(render(size, palette))))
+    entries.append((256, png_entry(render(256, palette))))
+    header = struct.pack("<HHH", 0, 1, len(entries))
+    offset = len(header) + 16 * len(entries)
+    table = payload = b""
+    for size, data in entries:
+        table += struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32,
+                             len(data), offset)
         payload += data
         offset += len(data)
-    path.write_bytes(header + entries + payload)
-    print(f"wrote {path} ({len(header + entries + payload)} bytes)")
+    path.write_bytes(header + table + payload)
+    print(f"wrote {path} ({len(header + table + payload)} bytes)")
 
 
 def main():
-    green = dict(
-        tile=(0x1E, 0x33, 0x24),
-        top=(0x81, 0xD0, 0x74),
-        body_top=(0x3E, 0x9C, 0x4F),
-        body_bottom=(0x24, 0x6B, 0x33),
-        band=(0x18, 0x4A, 0x24),
-    )
-    grey = dict(
-        tile=(0x2B, 0x2B, 0x2B),
-        top=(0xB8, 0xB8, 0xB8),
-        body_top=(0x8A, 0x8A, 0x8A),
-        body_bottom=(0x5C, 0x5C, 0x5C),
-        band=(0x40, 0x40, 0x40),
-    )
-    for name, palette in (("ext4-winfsp.ico", green), ("ext4-winfsp-idle.ico", grey)):
-        images = [(size, draw(size, **palette)) for size in (16, 32, 48)]
-        write_ico(HERE / name, images)
+    write_ico(HERE / "ext4-winfsp.ico", GREEN)
+    write_ico(HERE / "ext4-winfsp-idle.ico", GREY)
     return 0
 
 
