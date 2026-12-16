@@ -366,20 +366,21 @@ a block-device layer to that row. Each sequential write ended with
 `FlushFileBuffers`. The harness purged the Windows standby list before each
 read. Each row is the median of three runs. MiB/s values use binary MiB;
 files/s and ops/s are per second. Rows within each medium are sorted by
-sequential write speed, highest first.
+sequential write speed, highest first. Bold marks the best result in each
+column for each drive.
 
 | Tool | Seq write 128 MiB (MiB/s) | Seq read 128 MiB (MiB/s) | 4 KiB create and write (files/s) | 4 KiB read (files/s) | Empty file create and delete (ops/s) |
 |---|---:|---:|---:|---:|---:|
-| C: SSD | | | | | |
-| Ext4Windows 1.3.0 | 212.2 | 1,456.1 | 505 | 796 | 1,057 / 1,109 |
+| Samsung SSD 860 EVO | | | | | |
+| Ext4Windows 1.3.0 | **212.2** | **1,456.1** | 505 | 796 | 1,057 / 1,109 |
 | ext4-winfsp 0.3.1 | 191.0 | 461.6 | 981 | 1,165 | 4,086 / 3,672 |
-| Ext4Fsd 0.71 (VHD) | 156.6 | 455.4 | 3,012 | 7,186 | 8,103 / 11,297 |
+| Ext4Fsd 0.71 (VHD) | 156.6 | 455.4 | **3,012** | **7,186** | **8,103** / **11,297** |
 | ext4-win-driver 0.3.1 | 39.0 | 359.6 | 36 | 1,318 | 68 / 59 |
 | Pengwin 0.3.2 | 33.9 | 182.3 | 550 | 1,345 | 1,876 / 1,686 |
-| Kingston USB (NTFS) | | | | | |
-| Ext4Windows 1.3.0 | 14.6 | 101.1 | 443 | 762 | 901 / 1,028 |
-| ext4-winfsp 0.3.1 | 13.3 | 117.4 | 733 | 1,172 | 4,032 / 3,470 |
-| Ext4Fsd 0.71 (VHD) | 13.0 | 125.4 | 84 | 3,759 | 7,930 / 10,400 |
+| Kingston DataTraveler 3.0 | | | | | |
+| Ext4Windows 1.3.0 | **14.6** | 101.1 | 443 | 762 | 901 / 1,028 |
+| ext4-winfsp 0.3.1 | 13.3 | 117.4 | **733** | 1,172 | 4,032 / 3,470 |
+| Ext4Fsd 0.71 (VHD) | 13.0 | **125.4** | 84 | **3,759** | **7,930** / **10,400** |
 | Pengwin 0.3.2 | 6.5 | 37.2 | 374 | 1,309 | 1,244 / 1,214 |
 | ext4-win-driver 0.3.1 | 2.9 | 118.6 | 4 | 1,219 | 11 / 13 |
 
