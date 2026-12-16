@@ -248,6 +248,9 @@ begin
     // from the tray before uninstalling, or they point at a missing exe).
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ext4-winfsp-tray');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ext4win-tray');
+    // Do not leave our WinFsp setting behind: it also keeps the WinFsp
+    // registry key alive and breaks /REMOVEWINFSP cleanup.
+    RegDeleteValue(HKLM32, 'SOFTWARE\WinFsp', 'MountUseMountmgrFromFSD');
     // ext4-winfsp is gone first, so WinFsp has no client of ours left to break.
     if RemoveWinFsp then
     begin
