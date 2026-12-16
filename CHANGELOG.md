@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/WentTheFox/ext4-winfsp/compare/ext4-winfsp-v0.2.1...ext4-winfsp-v0.3.0) (2026-12-16)
+
+
+### Features
+
+* **winfsp:** mount drive letters through the Mount Manager ([7215b7b](https://github.com/WentTheFox/ext4-winfsp/commit/7215b7bf7ef5898de6dd1b4b95a2f91f6819b88c))
+
 ## [0.2.1](https://github.com/WentTheFox/ext4-winfsp/compare/ext4-winfsp-v0.2.0...ext4-winfsp-v0.2.1) (2026-12-16)
 
 
