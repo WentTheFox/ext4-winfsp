@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/WentTheFox/ext4-winfsp/compare/ext4-winfsp-v0.3.0...ext4-winfsp-v0.3.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **installer:** remove WinFsp mount setting on uninstall ([7d9c880](https://github.com/WentTheFox/ext4-winfsp/commit/7d9c8801c264558042bd19bc99cb45edb5cd6eb4))
+
 ## [0.3.0](https://github.com/WentTheFox/ext4-winfsp/compare/ext4-winfsp-v0.2.1...ext4-winfsp-v0.3.0) (2026-12-16)
 
 
