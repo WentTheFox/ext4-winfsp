@@ -74,16 +74,17 @@ pub struct DirEntry {
     pub file_type: u8,
 }
 
-/// Directories at least this big get their names cached after the first
-/// lookup; smaller ones are cheaper to scan than to index.
-const DIR_CACHE_MIN_BYTES: u64 = 16 * 1024;
+/// Every directory gets its names indexed after the first lookup; even one
+/// block of names is worth caching because a mounted directory is usually
+/// looked up many times.
+///
 /// Directories kept in the name cache at once.
 const DIR_CACHE_MAX_DIRS: usize = 32;
 /// Largest directory (in entries) worth caching.
 const DIR_CACHE_MAX_ENTRIES: usize = 500_000;
 const EXT4_CASEFOLD_FL: u32 = 0x4000_0000;
 
-/// Complete name -> inode maps of recently used large directories.
+/// Complete name -> inode maps of recently used directories.
 ///
 /// libext2fs resolves a name by scanning the directory linearly, which made
 /// every open in a directory with thousands of entries cost milliseconds.
@@ -93,9 +94,8 @@ const EXT4_CASEFOLD_FL: u32 = 0x4000_0000;
 struct DirCache {
     maps: std::collections::HashMap<u32, std::collections::HashMap<Vec<u8>, u32>>,
     order: std::collections::VecDeque<u32>,
-    /// Directories found too small to be worth caching, so that lookups in
-    /// them skip the size check.  A directory only grows by gaining an entry,
-    /// which always goes through `add` or `forget` and ends its stay here.
+    /// Directories that cannot be cached (not a directory, casefolded, or too
+    /// many entries), so lookups in them skip rebuilding a map every time.
     small: std::collections::HashSet<u32>,
 }
 
@@ -532,8 +532,7 @@ impl Fs {
         if !unsafe { iomanager::has_pending(self.raw) } {
             return Ok(());
         }
-        self.commit_pending()?;
-        unsafe { iomanager::flush_device(self.raw) }.map_err(Error::Io)
+        self.commit_pending()
     }
 
     /// Flush when a handle is closed.
@@ -690,10 +689,7 @@ impl Fs {
             return None;
         }
         let inode = self.read_inode(dir).ok()?;
-        if !inode.is_dir()
-            || inode.size() < DIR_CACHE_MIN_BYTES
-            || inode.flags() & EXT4_CASEFOLD_FL != 0
-        {
+        if !inode.is_dir() || inode.flags() & EXT4_CASEFOLD_FL != 0 {
             self.dir_cache.mark_small(dir);
             return None;
         }
@@ -715,6 +711,38 @@ impl Fs {
             ino = self.lookup(ino, comp)?.ok_or(Error::NotFound)?;
         }
         Ok(ino)
+    }
+
+    /// Walk an absolute path and return its inode and its parent directory.
+    pub fn resolve_with_parent(&mut self, components: &[&[u8]]) -> Result<(u32, u32)> {
+        let mut parent = sys::EXT2_ROOT_INO;
+        let mut ino = parent;
+        for comp in components {
+            parent = ino;
+            ino = self.lookup(ino, comp)?.ok_or(Error::NotFound)?;
+        }
+        Ok((ino, parent))
+    }
+
+    /// Walk a path until the first symlink component, returning the inode
+    /// reached (the symlink's inode when one is found), its data and whether
+    /// any component is a symlink.  Non-link paths are resolved in one pass.
+    pub fn resolve_for_security(&mut self, components: &[&[u8]]) -> Result<(u32, Inode, bool)> {
+        let mut ino = sys::EXT2_ROOT_INO;
+        let mut last = None;
+        for comp in components {
+            ino = self.lookup(ino, comp)?.ok_or(Error::NotFound)?;
+            let inode = self.read_inode(ino)?;
+            if inode.is_symlink() {
+                return Ok((ino, inode, true));
+            }
+            last = Some(inode);
+        }
+        let inode = match last {
+            Some(inode) => inode,
+            None => self.read_inode(ino)?,
+        };
+        Ok((ino, inode, false))
     }
 
     pub fn read_dir(&mut self, dir: u32) -> Result<Vec<DirEntry>> {
@@ -1498,12 +1526,14 @@ impl Ext2File {
             unsafe { iomanager::begin_data(self.fs) };
         }
         let result = self.write_at_inner(offset, buf);
+        // Realise the trailing partial block and the inode update while the
+        // transaction is still open.  The data section stays active through
+        // the flush so the last block can join the same direct write run as
+        // the blocks before it; metadata still goes to the transaction.
+        let flushed = check(unsafe { sys::ext2fs_file_flush(self.file) });
         if direct {
             unsafe { iomanager::end_data(self.fs) };
         }
-        // Realise the trailing partial block and the inode update while the
-        // transaction is still open.
-        let flushed = check(unsafe { sys::ext2fs_file_flush(self.file) });
         if direct && flushed.is_ok() {
             if let Ok(n) = &result {
                 if *n > 0 {

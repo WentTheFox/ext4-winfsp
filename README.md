@@ -310,9 +310,10 @@ The I/O path is tuned for cheap flash. A USB stick needs about a millisecond per
 erase block, and a single `SYNCHRONIZE CACHE` can cost milliseconds to seconds.
 The driver makes four changes:
 
-- coalesces block writes into runs of up to 8 MiB (`io::BlockWriter`). 8 MiB as
-  2048 separate 4 KiB writes took 2436 ms on the test stick; the same bytes in
-  one call took 87 ms;
+- coalesces block writes into runs of up to 8 MiB (`io::BlockWriter`) and
+  streams file data into its run as libext2fs writes it, without staging every
+  block in the transaction. 8 MiB as 2048 separate 4 KiB writes took 2436 ms on
+  the test stick; the same bytes in one call took 87 ms;
 - skips unchanged blocks. libext2fs rewrites every initialised bitmap on each
   flush. An in-memory shadow of the last on-disk contents
   (`iomanager::ChannelState::shadow`) lets the driver compare blocks for free

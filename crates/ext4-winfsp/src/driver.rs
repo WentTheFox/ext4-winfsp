@@ -121,6 +121,12 @@ impl<'a> FsGuard<'a> {
     fn resolve(&mut self, components: &[&[u8]]) -> winfsp::Result<u32> {
         self.0.resolve(components).map_err(fsp_err)
     }
+    fn resolve_with_parent(&mut self, components: &[&[u8]]) -> winfsp::Result<(u32, u32)> {
+        self.0.resolve_with_parent(components).map_err(fsp_err)
+    }
+    fn resolve_for_security(&mut self, components: &[&[u8]]) -> winfsp::Result<(u32, Inode, bool)> {
+        self.0.resolve_for_security(components).map_err(fsp_err)
+    }
     fn read_dir(&mut self, dir: u32) -> winfsp::Result<Vec<DirEntry>> {
         self.0.read_dir(dir).map_err(fsp_err)
     }
@@ -485,9 +491,8 @@ impl Driver {
         fs.0.xattr_set(ino, &stream, b"").map_err(fsp_err)?;
         let inode = fs.read_inode(ino)?;
         self.fill_stream_info(file_info.as_mut(), &inode, ino, &name, 0);
-        let mut ctx = self.context_for(&mut fs, ino, parent, name)?;
+        let mut ctx = self.context_for(ino, parent, name, false);
         ctx.stream = Some(stream);
-        ctx.is_dir = false;
         if create_options & FILE_DELETE_ON_CLOSE != 0 {
             ctx.delete.store(true, Ordering::SeqCst);
         }
@@ -584,42 +589,17 @@ impl Driver {
         Ok((parent, name))
     }
 
-    /// Whether any component of the path, the last one included, is a
-    /// symlink.  Looks each one up without following it.
-    fn path_has_symlink(&self, fs: &mut FsGuard<'_>, components: &[Vec<u8>]) -> bool {
-        let mut cur = 2;
-        for component in components {
-            match fs.lookup(cur, component) {
-                Ok(Some(next)) => {
-                    if fs.read_inode(next).is_ok_and(|i| i.is_symlink()) {
-                        return true;
-                    }
-                    cur = next;
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    fn context_for(
-        &self,
-        fs: &mut FsGuard<'_>,
-        ino: u32,
-        parent: u32,
-        name: Vec<u8>,
-    ) -> winfsp::Result<FileContext> {
-        let inode = fs.read_inode(ino)?;
-        Ok(FileContext {
+    fn context_for(&self, ino: u32, parent: u32, name: Vec<u8>, is_dir: bool) -> FileContext {
+        FileContext {
             ino,
             parent,
             name,
             stream: None,
-            is_dir: inode.is_dir(),
+            is_dir,
             delete: AtomicBool::new(false),
             deleted: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
-        })
+        }
     }
 }
 
@@ -637,11 +617,12 @@ impl FileSystemContext for Driver {
         // `get_reparse_point_by_name` about each one.  That costs a lock and a
         // path walk per prefix, on every open, so it is only worth doing for
         // the rare path that actually passes through a symlink.
-        let on_a_link = {
-            let (base, _) = map::split_stream(file_name);
-            let components = map::path_to_components(&base);
+        let (base, stream) = map::split_stream(file_name);
+        let components = map::path_to_components(&base);
+        let refs: Vec<&[u8]> = components.iter().map(|v| v.as_slice()).collect();
+        let (checked_ino, checked_inode, on_a_link) = {
             let mut fs = FsGuard::new(self.lock_fs());
-            self.path_has_symlink(&mut fs, &components)
+            fs.resolve_for_security(&refs)?
         };
         if on_a_link {
             if let Some(security) = reparse_point_resolver(file_name) {
@@ -657,11 +638,14 @@ impl FileSystemContext for Driver {
             target: self.stats.as_ref().map(|s| &s.security_nanos),
         };
         let mut fs = FsGuard::new(self.lock_fs());
-        let (base, stream) = map::split_stream(file_name);
-        let components = map::path_to_components(&base);
-        let ino = self.resolve_components(&mut fs, &components)?;
+        let (ino, inode) = if on_a_link {
+            let ino = fs.resolve(&refs)?;
+            let inode = fs.read_inode(ino)?;
+            (ino, inode)
+        } else {
+            (checked_ino, checked_inode)
+        };
         let name = components.last().cloned().unwrap_or_default();
-        let inode: Inode = fs.read_inode(ino)?;
         // WinFsp opens what this reports as existing and creates what it
         // reports as missing, so a stream that is not there has to say so.
         if let Some(stream) = &stream {
@@ -712,25 +696,20 @@ impl FileSystemContext for Driver {
         let mut fs = FsGuard::new(self.lock_fs());
         let (base, stream) = map::split_stream(file_name);
         let components = map::path_to_components(&base);
-        let ino = self.resolve_components(&mut fs, &components)?;
+        let refs: Vec<&[u8]> = components.iter().map(|v| v.as_slice()).collect();
+        let (ino, parent) = fs.resolve_with_parent(&refs)?;
         let name = components.last().cloned().unwrap_or_default();
-        let parent = if components.is_empty() {
-            ino
-        } else {
-            self.resolve_components(&mut fs, &components[..components.len() - 1])?
-        };
         let inode = fs.read_inode(ino)?;
         if let Some(stream) = stream {
             let value = self.stream_value(&mut fs, ino, &stream)?;
             self.fill_stream_info(file_info.as_mut(), &inode, ino, &name, value.len() as u64);
-            let mut ctx = self.context_for(&mut fs, ino, parent, name)?;
+            let mut ctx = self.context_for(ino, parent, name, false);
             ctx.stream = Some(stream);
-            ctx.is_dir = false;
             return Ok(ctx);
         }
         map::fill_file_info(file_info.as_mut(), &inode, ino, &name, self.hide_dotfiles);
         self.mark_dir_link(&mut fs, parent, ino, &inode, file_info.as_mut());
-        self.context_for(&mut fs, ino, parent, name)
+        Ok(self.context_for(ino, parent, name, inode.is_dir()))
     }
 
     fn close(&self, _context: Self::FileContext) {}
@@ -757,13 +736,8 @@ impl FileSystemContext for Driver {
         let mut fs = FsGuard::new(self.lock_fs());
         let (parent, name) = self.split_parent(&mut fs, file_name)?;
         // WinFsp's FSD resolves an existing name with `Open`; `Create` is only
-        // sent for a name that does not exist.  Treat a hit here as a lost
-        // race rather than guessing an open/overwrite disposition from
-        // `create_options` (those bits are CreateOptions flags, not a
-        // disposition).
-        if fs.lookup(parent, &name)?.is_some() {
-            return Err(nt(STATUS_OBJECT_NAME_COLLISION));
-        }
+        // sent for a name that does not exist.  A hit from a lost race comes
+        // back as `Exists` and is mapped to a name collision.
         let is_dir = create_options & FILE_DIRECTORY_FILE != 0;
 
         let ino = if extra_buffer_is_reparse_point {
@@ -792,7 +766,7 @@ impl FileSystemContext for Driver {
 
         let inode = fs.read_inode(ino)?;
         map::fill_file_info(file_info.as_mut(), &inode, ino, &name, self.hide_dotfiles);
-        let ctx = self.context_for(&mut fs, ino, parent, name)?;
+        let ctx = self.context_for(ino, parent, name, inode.is_dir());
         if create_options & FILE_DELETE_ON_CLOSE != 0 {
             ctx.delete.store(true, Ordering::SeqCst);
         }

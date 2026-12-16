@@ -537,6 +537,10 @@ struct ChannelState {
     metadata: Option<std::sync::Arc<MetadataMap>>,
     read_cache: ReadCache,
     block_cache: BlockCache,
+    /// A contiguous run of file data blocks written ahead of the metadata
+    /// transaction, waiting to be issued in one device write.
+    direct_first: Option<u64>,
+    direct_buf: Vec<u8>,
     /// Last content we know to be on disk for a block, so `finish_transaction`
     /// can tell whether libext2fs really changed a block without re-reading
     /// it.  libext2fs rewrites every initialised bitmap on each flush, and a
@@ -549,7 +553,58 @@ struct ChannelState {
 }
 
 impl ChannelState {
+    /// Write the queued run of file data to its final location.
+    fn flush_direct(&mut self) -> io::Result<()> {
+        let Some(first) = self.direct_first else {
+            return Ok(());
+        };
+        let bs = self.block_size as u64;
+        let count = self.direct_buf.len() as u64 / bs;
+
+        if let Some(journal) = self.journal.as_mut() {
+            journal.empty_if_live(&mut self.backend, first..first + count)?;
+        }
+        self.backend.write_all_at(first * bs, &self.direct_buf)?;
+        self.direct_first = None;
+        self.direct_buf.clear();
+        Ok(())
+    }
+
+    /// Queue one whole data block, coalescing contiguous blocks into one write.
+    fn push_direct(&mut self, block: u64, data: &[u8]) -> io::Result<()> {
+        let bs = self.block_size as u64;
+        if let Some(first) = self.direct_first {
+            let slots = self.direct_buf.len() as u64 / bs;
+            if block >= first && block < first + slots {
+                // libext2fs allocates a block by writing zeros and then writes
+                // the data over it; keep only the newest contents in the run.
+                let at = ((block - first) * bs) as usize;
+                self.direct_buf[at..at + data.len()].copy_from_slice(data);
+                return Ok(());
+            }
+            if block == first + slots
+                && self.direct_buf.len() + data.len() <= crate::io::MAX_RUN_BYTES
+            {
+                self.direct_buf.extend_from_slice(data);
+                return Ok(());
+            }
+        }
+        self.flush_direct()?;
+        self.direct_first = Some(block);
+        self.direct_buf.extend_from_slice(data);
+        Ok(())
+    }
+
     fn read(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if let Some(first) = self.direct_first {
+            let bs = self.block_size as u64;
+            let start = first * bs;
+            let end = start + self.direct_buf.len() as u64;
+            let read_end = offset + buf.len() as u64;
+            if offset < end && read_end > start {
+                self.flush_direct()?;
+            }
+        }
         let bs = self.block_size;
         let pending = match &self.transaction {
             Some(tx) if bs != 0 => tx.overlaps(offset, buf.len(), bs),
@@ -633,6 +688,13 @@ impl ChannelState {
             ));
         }
 
+        if let Some(direct_first) = self.direct_first {
+            let dstart = direct_first * bs;
+            let dend = dstart + self.direct_buf.len() as u64;
+            if start * bs < dend && (start + blocks) * bs > dstart {
+                self.flush_direct()?;
+            }
+        }
         let len = (blocks * bs) as usize;
         self.read_cache.blocks = 0;
         self.read_cache.buf.resize(len, 0);
@@ -701,6 +763,36 @@ impl ChannelState {
         self.block_cache
             .evict_range(self.block_size as u64, offset, buf.len() as u64);
         let is_data = self.data_depth > 0;
+        let bs = self.block_size as u64;
+
+        if is_data && bs != 0 && offset % bs == 0 && !buf.is_empty() && buf.len() as u64 % bs == 0 {
+            let first = offset / bs;
+            let count = buf.len() as u64 / bs;
+            let all_data = self
+                .metadata
+                .as_ref()
+                .is_some_and(|map| (first..first + count).all(|block| !map.contains(block)));
+            let no_pending = self.transaction.as_ref().map_or(true, |tx| {
+                tx.blocks.range(first..first + count).next().is_none()
+            });
+            if all_data && no_pending {
+                let block_size = bs as usize;
+                for (i, block) in (first..first + count).enumerate() {
+                    let at = i * block_size;
+                    self.push_direct(block, &buf[at..at + block_size])?;
+                }
+                return Ok(());
+            }
+        }
+        if let Some(first) = self.direct_first {
+            let bs = self.block_size as u64;
+            let start = first * bs;
+            let end = start + self.direct_buf.len() as u64;
+            let write_end = offset + buf.len() as u64;
+            if offset < end && write_end > start {
+                self.flush_direct()?;
+            }
+        }
         match (&mut self.transaction, self.block_size) {
             (Some(tx), bs) if bs != 0 => {
                 let metadata = self.metadata.clone();
@@ -733,10 +825,18 @@ impl ChannelState {
     /// descriptors on each flush; on a USB stick that turns one small write
     /// into dozens of scattered 4 KiB writes, which can each cost seconds.
     fn finish_transaction(&mut self) -> io::Result<()> {
+        let had_direct = self.direct_first.is_some();
+        self.flush_direct()?;
         let Some(tx) = self.transaction.take() else {
+            if had_direct {
+                self.backend.flush()?;
+            }
             return Ok(());
         };
         if tx.is_empty() {
+            if had_direct {
+                self.backend.flush()?;
+            }
             return Ok(());
         }
         // Frees recorded so far are part of this transaction.
@@ -885,6 +985,8 @@ unsafe extern "C" fn io_open(
         metadata: None,
         read_cache: ReadCache::default(),
         block_cache: BlockCache::new(),
+        direct_first: None,
+        direct_buf: Vec::new(),
         shadow: std::collections::HashMap::new(),
         crash_after_commit: false,
     });
@@ -1023,7 +1125,8 @@ unsafe extern "C" fn io_flush(channel: sys::io_channel) -> Errcode {
     if channel.is_null() {
         return sys::EXT2_ET_INVALID_ARGUMENT as Errcode;
     }
-    match state(channel).backend.flush() {
+    let state = state(channel);
+    match state.flush_direct().and_then(|()| state.backend.flush()) {
         Ok(()) => 0,
         Err(_) => sys::EXT2_ET_SHORT_WRITE as Errcode,
     }
@@ -1107,9 +1210,9 @@ pub unsafe fn end(fs: sys::ext2_filsys) -> bool {
 ///
 /// `fs` must be an open filesystem that uses this io_manager.
 pub unsafe fn has_pending(fs: sys::ext2_filsys) -> bool {
-    state_of(fs)
-        .and_then(|state| state.transaction.as_ref())
-        .is_some_and(|tx| !tx.is_empty())
+    state_of(fs).is_some_and(|state| {
+        state.direct_first.is_some() || state.transaction.as_ref().is_some_and(|tx| !tx.is_empty())
+    })
 }
 
 /// Number of bytes buffered in the current transaction.
@@ -1119,8 +1222,14 @@ pub unsafe fn has_pending(fs: sys::ext2_filsys) -> bool {
 /// `fs` must be an open filesystem that uses this io_manager.
 pub unsafe fn pending_bytes(fs: sys::ext2_filsys) -> usize {
     state_of(fs)
-        .and_then(|state| state.transaction.as_ref())
-        .map(|tx| tx.blocks.values().map(Vec::len).sum())
+        .map(|state| {
+            state.direct_buf.len()
+                + state
+                    .transaction
+                    .as_ref()
+                    .map(|tx| tx.blocks.values().map(Vec::len).sum::<usize>())
+                    .unwrap_or(0)
+        })
         .unwrap_or(0)
 }
 
@@ -1354,6 +1463,7 @@ pub unsafe fn write_raw(fs: sys::ext2_filsys, block: u64, buf: &[u8]) -> io::Res
     let Some(state) = state_of(fs) else {
         return Err(io::Error::new(io::ErrorKind::NotConnected, "no channel"));
     };
+    state.flush_direct()?;
     let bs = state.block_size as u64;
     state.invalidate_read_cache(block * bs, buf.len() as u64);
     state
