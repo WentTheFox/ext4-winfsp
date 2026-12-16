@@ -336,6 +336,60 @@ commit batching), reads at about 1 GB/s and copies at about 35 MB/s, which is
 that disk's own write speed. The remaining large-file limit is the device, not
 the driver.
 
+## Comparison with other free ext4 drivers
+
+Snapshot of the free/open-source ext4-on-Windows options tested on one
+machine in December 2026. Feature notes come from each project's
+documentation and our mount checks; performance was measured on throwaway
+ext4 images with the method below.
+
+| Project (tested version) | License | Implementation | Read/write and recovery | ext4 coverage | Mounting and Windows integration | Caveats |
+|---|---|---|---|---|---|---|
+| **[ext4-winfsp 0.3.1](https://github.com/WentTheFox/ext4-winfsp)** | GPL-3.0 | User mode: Rust + WinFsp + vendored `libext2fs` (e2fsprogs 1.47.4) | RW; JBD2 writer and replay, crash-safe checkpoints; unknown incompat features refused | ext2/3/4 via e2fsprogs; 64-bit, extents, `metadata_csum`; encrypt/casefold/verity mount read-only | Images and raw partitions; raw disks through broker without admin; Mount Manager drive letters; tray and logon autostart; symlinks as reparse points; POSIX permissions mapped to Windows ACLs; xattrs as alternate data streams; hard links reported, created with `ext4-winfsp link` | One serialized dispatcher (libext2fs is not thread-safe); extended attribute value must fit one block; no external journals; WinFsp cannot create hard links from Explorer (`mklink /H`) |
+| **[Pengwin 0.3.2](https://github.com/althk/pengwin)** | MIT | User mode: Rust `ext4-core` + WinFsp | Read-only by default; `--rw`; journal replay, allocator, cleanup on unmount | Pure-Rust ext4 parser; 4 KiB-block image tested; no documented xattr/ACL/hard-link support | Images and raw disks; drive letter or directory junction; on-disk LRU sector cache; CLI only | Raw disks and directory junctions need admin; a 1 KiB-block test image failed write with `journal block 32 is out of range`; no tray/installer; minimal Windows permission integration |
+| **[Ext4Windows 1.3.0](https://github.com/Mateuscruz19/Ext4Windows)** | GPL-2.0 | User mode: C++17 + WinFsp + lwext4 | Read-only by default; `--rw`; journal recovery and write transactions (project changelog), read-only orphan check before RW mount | ext4 extents, 64-bit block arithmetic, large files, symlinks; 1.3.0 handles `metadata_csum_seed` and `orphan_file`; mode bits mapped to Windows attributes | Images and raw partitions (`scan`); background server and tray with named-pipe IPC; multiple simultaneous mounts | Global lwext4 mutex; no documented xattr, POSIX-owner or hard-link integration; raw partitions use an elevated helper |
+| **[ext4-win-driver 0.3.1](https://github.com/antimatter-studios/ext4-win-driver)** | GPL-3.0 | User mode: Rust `fs-ext4` (`rust-fs-ext4`) + WinFsp | RW by default; `--ro`; JBD2-journalled writes and replay; experimental read-only LUKS2 | ext2/3/4 including extents, 64-bit, inline data, metadata checksums, xattrs/ACLs, symlinks and hard links; CLI browser with `audit`, `readlink`, `listxattr` | Images, raw devices and whole-disk `--part` slices; `ExtFsWatcher` service auto-mounts arriving disks; right-click `.img` verb; no tray UI | Very slow create/metadata path in our measurements (especially on USB); unsigned installer trips SmartScreen; LUKS2 is read-only and behind `--experimental` |
+| **[Ext4Fsd 0.71](https://github.com/bobranten/Ext4Fsd)** | GPL-2.0 | Kernel-mode C filesystem driver (Ext2Fsd fork) + Ext2Mgr/Ext2Srv tools | RW; internal journal replay only (no log-based writes or external journal); bigalloc/quota/project/verity/orphan_present force read-only; EA_INODE/MMP/inline_data/encrypt/casefold/largedir refused | ext2/3/4 extents (extend/shrink), 64-bit block numbers, metadata checksums, htree, symlinks, hard links, mount-as-user uid/gid; no xattr/ACL support | Windows volumes/partitions only, no direct image-file mount (VHD/VHDX works); drive letters through DefineDosDevice or MountMgr; Ext2Mgr GUI | Kernel driver needs admin install (signed 0.71 build); upstream README warns of crash/data-loss risk; older code base; mounted VHDs are held open by the filesystem driver |
+
+### Performance on throwaway images
+
+Measured on Windows 11 Pro (build 10.0.28000), on a Samsung SSD 860 EVO
+500 GB SATA SSD (`C:`) and a Kingston DataTraveler 3.0 62 GB USB stick
+(`G:`, reformatted NTFS for the test). Each tool and medium got a fresh
+512 MiB ext4 image (4 KiB blocks, default e2fsprogs 1.47 features).
+Ext4Fsd cannot mount an image file directly, so its filesystem was a
+512 MiB ext4 partition in a 514 MiB fixed VHD attached as a Windows
+volume; the VHD adds a block-device layer to that row. Every sequential
+write ended with `FlushFileBuffers`; reads were run after purging the
+Windows standby list. Three runs per row, median shown (MiB/s are binary
+MiB; files/s and ops/s are per second).
+
+| Tool | Seq write 128 MiB (MiB/s) | Seq read 128 MiB (MiB/s) | 4 KiB create/write (files/s) | 4 KiB read (files/s) | Empty file create / delete (ops/s) |
+|---|---:|---:|---:|---:|---:|
+| **`C:` SSD** | | | | | |
+| ext4-winfsp 0.3.1 | 191.0 | 461.6 | 981 | 1,165 | 4,086 / 3,672 |
+| Pengwin 0.3.2 | 33.9 | 182.3 | 550 | 1,345 | 1,876 / 1,686 |
+| Ext4Windows 1.3.0 | 212.2 | 1,456.1 | 505 | 796 | 1,057 / 1,109 |
+| ext4-win-driver 0.3.1 | 39.0 | 359.6 | 36 | 1,318 | 68 / 59 |
+| Ext4Fsd 0.71 (VHD) | 156.6 | 455.4 | 3,012 | 7,186 | 8,103 / 11,297 |
+| **Kingston USB (NTFS)** | | | | | |
+| ext4-winfsp 0.3.1 | 13.3 | 117.4 | 733 | 1,172 | 4,032 / 3,470 |
+| Pengwin 0.3.2 | 6.5 | 37.2 | 374 | 1,309 | 1,244 / 1,214 |
+| Ext4Windows 1.3.0 | 14.6 | 101.1 | 443 | 762 | 901 / 1,028 |
+| ext4-win-driver 0.3.1 | 2.9 | 118.6 | 4 | 1,219 | 11 / 13 |
+| Ext4Fsd 0.71 (VHD) | 13.0 | 125.4 | 84 | 3,759 | 7,930 / 10,400 |
+
+Workloads: 128 MiB sequential write in 1 MiB chunks; sequential read of
+the same file; 200 files of 4 KiB each created/written/closed and then
+read; 500 empty files created and deleted in separate directories (each
+run uses fresh directories because the image is not cleaned during the
+benchmark: 512 MiB holds all three runs). `ext4-win-driver` USB has only
+two complete repeats; the third exceeded the 15-minute timeout during
+the 4 KiB file workload. The USB stick has severe stalls on many small
+random writes, so small-file and metadata numbers on USB vary more than
+the sequential ones. Results are a snapshot of these builds on this
+machine, not a general ranking.
+
 ## Permissions, streams and links
 
 ### Permissions
