@@ -57,6 +57,8 @@ Assert ($traySelf.ExitCode -eq 0) 'installed tray passes its self-test'
 Assert (Test-Path "$dir\LICENSE") 'LICENSE installed'
 Assert (Test-Path "$dir\NOTICE.txt") 'NOTICE installed'
 Assert (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\WinFsp') 'WinFsp present'
+$winfsp = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\WinFsp' -ErrorAction SilentlyContinue
+Assert ($winfsp.MountUseMountmgrFromFSD -eq 1) 'WinFsp mounts drive letters through the Mount Manager'
 
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 Assert ($machinePath -split ';' -contains $dir) 'install dir is on the machine PATH'

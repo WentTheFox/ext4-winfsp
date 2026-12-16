@@ -109,6 +109,15 @@ Details of the WinFsp layer (`crates/ext4-winfsp`):
   `NUL.txt`, `COM1` — Windows would open the device instead of the file), and a
   real private-use character in that range are mapped to `U+F000 + byte`. This
   is the Cygwin/WSL convention and it is reversible.
+- Drive letters are mounted through WinFsp's Mount Manager support (`\\.\X:`),
+  so `mountvol`, `Win32_Volume`, `fsutil`, `GetVolumePathName` and
+  `GetFinalPathNameByHandle` treat the drive as a real volume. PowerShell's
+  `Get-Volume` still does not list it: its `MSFT_Volume` provider only
+  enumerates disk-backed volumes. `Get-PSDrive`, `Get-CimInstance
+  Win32_LogicalDisk`/`Win32_Volume`, `DriveInfo` and Explorer work. The
+  installer sets WinFsp's `MountUseMountmgrFromFSD` setting so this works
+  without elevation; without it, or on an older WinFsp, the mount falls back
+  to a plain drive letter.
 - ext4 timestamps (seconds, nanoseconds and the extra-epoch bits) convert to
   FILETIME. The inode number is the file index, and hard link counts are
   reported.

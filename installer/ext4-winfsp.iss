@@ -162,6 +162,11 @@ begin
          or ((code <> 0) and (code <> 3010)) then
         RaiseException('WinFsp could not be installed (msiexec exit code ' + IntToStr(code) + ').');
     end;
+    // Let WinFsp's kernel driver talk to the Mount Manager itself, so an
+    // unprivileged mount process can mount as \\.\X: and have the drive be a
+    // real volume (mountvol, Win32_Volume, fsutil).  WinFsp reads this from
+    // its 32-bit-view key on 64-bit Windows.
+    RegWriteDWordValue(HKLM32, 'SOFTWARE\WinFsp', 'MountUseMountmgrFromFSD', 1);
     // Automatic start: normal users cannot start a service themselves.
     if Sc('create {#ServiceName} binPath= "\"' + ExpandConstant('{app}\ext4-winfsp-broker.exe') + '\" --service" start= auto DisplayName= "ext4-winfsp broker"') <> 0 then
       RaiseException('Could not register the ext4-winfsp-broker service.');

@@ -659,8 +659,28 @@ fn cmd_mount(
     let shared_fs = driver.shared_fs();
     let mut host =
         FileSystemHost::new(volume_params, driver).context("WinFsp initialisation failed")?;
-    host.mount(mountpoint)
-        .with_context(|| format!("cannot mount on {mountpoint}"))?;
+    // A drive letter mounted through WinFsp's Mount Manager integration is a
+    // real Windows volume: mountvol and Win32_Volume see it, fsutil and
+    // GetVolumePathName/GetFinalPathNameByHandle work, and SQL Server-style
+    // volume consumers accept it.  (Get-Volume's MSFT_Volume provider still
+    // only lists disk-backed volumes.)  WinFsp spells that mount point
+    // `\\.\X:`.  It needs WinFsp's MountUseMountmgrFromFSD setting (the
+    // installer sets it) or an elevated process; fall back to a plain drive
+    // letter so mounting still works without either.
+    let mut mounted_via_mountmgr = false;
+    if let Some(target) = mountmgr_mountpoint(mountpoint) {
+        match host.mount(target.as_str()) {
+            Ok(()) => mounted_via_mountmgr = true,
+            Err(e) => tracing::warn!(
+                "Mount Manager mount on {target} failed ({e}); \
+                 falling back to a plain drive letter (not a Windows volume)"
+            ),
+        }
+    }
+    if !mounted_via_mountmgr {
+        host.mount(mountpoint)
+            .with_context(|| format!("cannot mount on {mountpoint}"))?;
+    }
 
     // Mark the drive with our icon in Explorer (best-effort; the mount
     // itself does not depend on it).
@@ -982,8 +1002,17 @@ fn wide_nul(s: &str) -> Vec<u16> {
 /// The drive letter of a mountpoint like `L:` or `L:\`, uppercased.
 fn drive_letter(mountpoint: &str) -> Option<char> {
     let b = mountpoint.as_bytes();
-    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
-        .then(|| (b[0] as char).to_ascii_uppercase())
+    let is_drive = b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && b[2..].iter().all(|&c| c == b'\\' || c == b'/');
+    is_drive.then(|| (b[0] as char).to_ascii_uppercase())
+}
+
+/// WinFsp's Mount Manager spelling of a drive-letter mount point (`\\.\X:`).
+/// Directories and anything already in another form return `None`.
+fn mountmgr_mountpoint(mountpoint: &str) -> Option<String> {
+    drive_letter(mountpoint).map(|letter| format!(r"\\.\{letter}:"))
 }
 
 fn drive_icon_path(letter: char) -> Option<PathBuf> {
@@ -1549,6 +1578,16 @@ mod icon_tests {
         assert_eq!(px(&buf, w, 2, 2), [0, 0, 0, 0]);
         // Badge edge is opaque.
         assert_eq!(px(&buf, w, cx + 14, cy)[3], 255);
+    }
+
+    #[test]
+    fn mountmgr_mountpoint_only_for_drive_letters() {
+        assert_eq!(mountmgr_mountpoint("L:").as_deref(), Some(r"\\.\L:"));
+        assert_eq!(mountmgr_mountpoint("l:\\").as_deref(), Some(r"\\.\L:"));
+        assert_eq!(mountmgr_mountpoint(r"C:\mnt\linux"), None);
+        assert_eq!(mountmgr_mountpoint(r"\\.\L:"), None);
+        assert_eq!(drive_letter("L:"), Some('L'));
+        assert_eq!(drive_letter(r"C:\mnt\linux"), None);
     }
 
     #[test]
