@@ -1357,78 +1357,97 @@ fn in_triangle(x: f32, y: f32, a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> b
 }
 
 /// Composite the ext4 badge (green disc, white ring, simple penguin) onto
-/// the lower-right corner of a top-down BGRA buffer.
+/// the lower-right corner of a top-down BGRA buffer.  Every pixel is
+/// supersampled (SS x SS) so all edges — disc, ring, body, belly, eyes,
+/// beak, feet — are antialiased, not just the outer rim.
 fn composite_badge(pixels: &mut [u8], w: u32, h: u32) {
     // BGRA channel order as stored.
     const GREEN: [u8; 3] = [0x4F, 0x9E, 0x2E]; // #2E9E4F
     const WHITE: [u8; 3] = [255, 255, 255];
     const BLACK: [u8; 3] = [39, 24, 17]; // #111827
     const ORANGE: [u8; 3] = [22, 115, 249]; // #F97316
+    const SS: u32 = 8;
 
-    let (w, h) = (w as f32, h as f32);
-    let cx = w * 0.74;
-    let cy = h * 0.74;
-    let r = w.min(h) * 0.27;
+    let (wf, hf) = (w as f32, h as f32);
+    let cx = wf * 0.74;
+    let cy = hf * 0.74;
+    let r = wf.min(hf) * 0.27;
     if r < 1.5 {
         return;
     }
-    let set = |pixels: &mut [u8], i: usize, c: [u8; 3]| {
-        pixels[i] = c[0];
-        pixels[i + 1] = c[1];
-        pixels[i + 2] = c[2];
-        pixels[i + 3] = 255;
+
+    // Colour of the badge at (px, py), or None outside the disc.
+    let sample = |px: f32, py: f32| -> Option<[u8; 3]> {
+        let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+        if d > r {
+            return None;
+        }
+        let mut color = if d > r * 0.86 { WHITE } else { GREEN };
+        if in_ellipse(px, py, cx - 0.24 * r, cy + 0.55 * r, 0.17 * r, 0.09 * r)
+            || in_ellipse(px, py, cx + 0.24 * r, cy + 0.55 * r, 0.17 * r, 0.09 * r)
+        {
+            color = ORANGE; // feet
+        }
+        if in_ellipse(px, py, cx, cy + 0.03 * r, 0.47 * r, 0.61 * r) {
+            color = BLACK; // body
+        }
+        if in_ellipse(px, py, cx, cy + 0.20 * r, 0.27 * r, 0.40 * r) {
+            color = WHITE; // belly
+        }
+        let eye = |ex: f32| in_ellipse(px, py, ex, cy - 0.24 * r, 0.10 * r, 0.14 * r);
+        if eye(cx - 0.17 * r) || eye(cx + 0.17 * r) {
+            color = WHITE;
+        }
+        if r >= 14.0 {
+            let pupil = |ex: f32| in_ellipse(px, py, ex, cy - 0.22 * r, 0.05 * r, 0.08 * r);
+            if pupil(cx - 0.17 * r) || pupil(cx + 0.17 * r) {
+                color = BLACK;
+            }
+        }
+        if in_triangle(
+            px,
+            py,
+            (cx - 0.15 * r, cy - 0.14 * r),
+            (cx + 0.15 * r, cy - 0.14 * r),
+            (cx, cy + 0.03 * r),
+        ) {
+            color = ORANGE; // beak
+        }
+        Some(color)
     };
-    for y in 0..h as u32 {
-        for x in 0..w as u32 {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
-            if d > r {
+
+    // Only pixels near the disc can be touched.
+    let x0 = ((cx - r - 1.0).floor().max(0.0)) as u32;
+    let x1 = ((cx + r + 1.0).ceil().min(wf)) as u32;
+    let y0 = ((cy - r - 1.0).floor().max(0.0)) as u32;
+    let y1 = ((cy + r + 1.0).ceil().min(hf)) as u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let mut acc = [0f32; 3];
+            let mut covered = 0u32;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    if let Some(c) = sample(px, py) {
+                        covered += 1;
+                        for ch in 0..3 {
+                            acc[ch] += c[ch] as f32;
+                        }
+                    }
+                }
+            }
+            if covered == 0 {
                 continue;
             }
-            let i = ((y * w as u32 + x) * 4) as usize;
-            // Ring, then green disc; soften the outer edge by one pixel.
-            let mut color = if d > r * 0.86 { WHITE } else { GREEN };
-            if in_ellipse(px, py, cx - 0.24 * r, cy + 0.55 * r, 0.17 * r, 0.09 * r)
-                || in_ellipse(px, py, cx + 0.24 * r, cy + 0.55 * r, 0.17 * r, 0.09 * r)
-            {
-                color = ORANGE; // feet
+            let t = covered as f32 / (SS * SS) as f32;
+            let i = ((y * w + x) * 4) as usize;
+            for ch in 0..3 {
+                let badge = acc[ch] / covered as f32;
+                let old = pixels[i + ch] as f32;
+                pixels[i + ch] = (badge * t + old * (1.0 - t)).round() as u8;
             }
-            if in_ellipse(px, py, cx, cy + 0.03 * r, 0.47 * r, 0.61 * r) {
-                color = BLACK; // body
-            }
-            if in_ellipse(px, py, cx, cy + 0.20 * r, 0.27 * r, 0.40 * r) {
-                color = WHITE; // belly
-            }
-            let eye = |ex: f32| in_ellipse(px, py, ex, cy - 0.24 * r, 0.10 * r, 0.14 * r);
-            if eye(cx - 0.17 * r) || eye(cx + 0.17 * r) {
-                color = WHITE;
-            }
-            if r >= 14.0 {
-                let pupil = |ex: f32| in_ellipse(px, py, ex, cy - 0.22 * r, 0.05 * r, 0.08 * r);
-                if pupil(cx - 0.17 * r) || pupil(cx + 0.17 * r) {
-                    color = BLACK;
-                }
-            }
-            if in_triangle(
-                px,
-                py,
-                (cx - 0.15 * r, cy - 0.14 * r),
-                (cx + 0.15 * r, cy - 0.14 * r),
-                (cx, cy + 0.03 * r),
-            ) {
-                color = ORANGE; // beak
-            }
-            if d > r - 1.0 {
-                // Blend the disc edge with what was there.
-                let t = ((r - d) + 0.5).clamp(0.0, 1.0);
-                for ch in 0..3 {
-                    let old = pixels[i + ch] as f32;
-                    pixels[i + ch] = (color[ch] as f32 * t + old * (1.0 - t)).round() as u8;
-                }
-                pixels[i + 3] = (255.0 * t + pixels[i + 3] as f32 * (1.0 - t)).round() as u8;
-            } else {
-                set(pixels, i, color);
-            }
+            pixels[i + 3] = (255.0 * t + pixels[i + 3] as f32 * (1.0 - t)).round() as u8;
         }
     }
 }
