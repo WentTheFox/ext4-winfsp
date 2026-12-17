@@ -429,10 +429,10 @@ or `444` for every file, and Git Bash's `chmod` does nothing here. For the real
 bits use the driver's own commands, which ask the running mount:
 
 ```powershell
-ext4-winfsp stat H:\workun.sh        # - 0755 1000:1000 H:\workun.sh
+ext4-winfsp stat H:\work\run.sh        # - 0755 1000:1000 H:\work\run.sh
 ext4-winfsp chmod 600 H:\home\me\.ssh\id_ed25519
-ext4-winfsp chmod u+x,go-w H:\workun.sh   # octal or symbolic, like chmod
-ext4-winfsp chown 1000:1000 H:\workun.sh  # numeric ids; `:1000` sets only the group
+ext4-winfsp chmod u+x,go-w H:\work\run.sh   # octal or symbolic, like chmod
+ext4-winfsp chown 1000:1000 H:\work\run.sh  # numeric ids; `:1000` sets only the group
 ```
 
 Mounts started by an older build answer `unknown request`; remount to get them.
