@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/WentTheFox/ext4-winfsp/compare/ext4-winfsp-v0.3.1...ext4-winfsp-v0.4.0) (2026-12-17)
+
+
+### Features
+
+* add stat, chmod and chown commands for real ext4 modes ([ec8a72d](https://github.com/WentTheFox/ext4-winfsp/commit/ec8a72dafa3523c62c0c3c63f73695153f4d5d6a))
+
+
+### Performance Improvements
+
+* stream file data and trim open-path work ([0cb3d32](https://github.com/WentTheFox/ext4-winfsp/commit/0cb3d3217881ac7ffb82e2c2d2bdefc7b1b5fba9))
+
 ## [0.3.1](https://github.com/WentTheFox/ext4-winfsp/compare/ext4-winfsp-v0.3.0...ext4-winfsp-v0.3.1) (2026-12-16)
 
 
