@@ -214,14 +214,14 @@ dependencies = [
 
 [[package]]
 name = "ext2fs-sys"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "ext4-winfsp"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -238,14 +238,14 @@ dependencies = [
 
 [[package]]
 name = "ext4-winfsp-broker"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "ext4-winfsp-tray"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
  "tempfile",
  "windows-sys 0.59.0",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "ext4bench"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
  "ext4fs",
  "flate2",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "ext4fs"
-version = "0.1.0"
+version = "0.3.1"
 dependencies = [
  "ext2fs-sys",
  "flate2",

@@ -95,6 +95,32 @@ enum Command {
         /// The new name, in an existing folder of the same mount.
         new: PathBuf,
     },
+    /// Show the real ext4 mode, owner and group of files on a mounted volume.
+    ///
+    /// Windows programs (Python, Node, git, the C runtime) only see 666 or
+    /// 444 here; this asks the mount for the permission bits on disk.
+    Stat {
+        /// Files or folders on a mounted ext4 volume.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Change the ext4 permission bits of files on a mounted volume.
+    ///
+    /// MODE is octal (`755`, `4755`) or symbolic (`u+x`, `go-w`, `a=rX`).
+    Chmod {
+        mode: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Change the ext4 owner and group of files on a mounted volume.
+    ///
+    /// OWNER is `UID`, `UID:GID`, `:GID` or `UID:` (numeric ids; the group is
+    /// left alone when omitted).
+    Chown {
+        owner: String,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Stop a mounted filesystem cleanly (flushes and marks it clean).
     Unmount {
         /// Process id printed by `ext4-winfsp mount`; omit if only one is running.
@@ -264,6 +290,9 @@ fn main() -> Result<()> {
             )
         }
         Command::Link { existing, new } => cmd_link(&existing, &new),
+        Command::Stat { paths } => cmd_stat(&paths),
+        Command::Chmod { mode, paths } => cmd_chmod(&mode, &paths),
+        Command::Chown { owner, paths } => cmd_chown(&owner, &paths),
         Command::Unmount { pid } => cmd_unmount(pid),
     }
 }
@@ -802,6 +831,93 @@ fn cmd_link(existing: &Path, new: &Path) -> Result<()> {
         }
     }
     Err(last.expect("at least one mount was tried"))
+}
+
+/// Run `ask` against each running mount until one owns `path`.
+fn on_mount<T>(path: &Path, ask: impl Fn(u32, &str) -> Result<T>) -> Result<T> {
+    let path = std::path::absolute(path).with_context(|| format!("cannot resolve {path:?}"))?;
+    let path = path.to_string_lossy();
+    let mounts = running_mounts();
+    if mounts.is_empty() {
+        bail!("no mounted ext4-winfsp process found");
+    }
+    let mut last = None;
+    for pid in mounts {
+        match ask(pid, &path) {
+            Ok(value) => return Ok(value),
+            // "not on this mount" from one mount is not final: another may own it.
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("at least one mount was tried"))
+}
+
+/// Run `each` over `paths`, reporting every failure; fails if any did.
+fn for_each_path(paths: &[PathBuf], each: impl Fn(&Path) -> Result<()>) -> Result<()> {
+    let mut failed = 0;
+    for path in paths {
+        if let Err(e) = each(path) {
+            eprintln!("{}: {e:#}", path.display());
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} paths failed", paths.len());
+    }
+    Ok(())
+}
+
+fn cmd_stat(paths: &[PathBuf]) -> Result<()> {
+    for_each_path(paths, |path| {
+        let line = on_mount(path, control::request_stat)?;
+        // "0644 1000 1000 100644"
+        let mut parts = line.split(' ');
+        let (mode, uid, gid, full) = (
+            parts.next().unwrap_or("?"),
+            parts.next().unwrap_or("?"),
+            parts.next().unwrap_or("?"),
+            parts.next().unwrap_or("0"),
+        );
+        let kind = match u32::from_str_radix(full, 8).unwrap_or(0) & 0o170000 {
+            0o040000 => 'd',
+            0o120000 => 'l',
+            0o100000 => '-',
+            _ => '?',
+        };
+        println!("{kind} {mode} {uid}:{gid} {}", path.display());
+        Ok(())
+    })
+}
+
+fn cmd_chmod(mode: &str, paths: &[PathBuf]) -> Result<()> {
+    for_each_path(paths, |path| {
+        let applied = on_mount(path, |pid, p| control::request_chmod(pid, p, mode))?;
+        println!("{applied} {}", path.display());
+        Ok(())
+    })
+}
+
+fn cmd_chown(owner: &str, paths: &[PathBuf]) -> Result<()> {
+    let (uid, gid) = match owner.split_once(':') {
+        Some((u, g)) => (u, g),
+        None => (owner, ""),
+    };
+    let or_dash = |s: &str| {
+        if s.is_empty() {
+            "-".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    let (uid, gid) = (or_dash(uid), or_dash(gid));
+    if uid == "-" && gid == "-" {
+        bail!("name an owner, a group, or both");
+    }
+    for_each_path(paths, |path| {
+        let applied = on_mount(path, |pid, p| control::request_chown(pid, p, &uid, &gid))?;
+        println!("{applied} {}", path.display());
+        Ok(())
+    })
 }
 
 fn cmd_unmount(pid: Option<u32>) -> Result<()> {
