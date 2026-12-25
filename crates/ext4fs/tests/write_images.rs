@@ -413,3 +413,37 @@ fn a_committed_but_uncheckpointed_transaction_is_replayed() {
         assert_eq!(read_file(&mut fs, ino), b"written before the crash\n");
     }
 }
+
+/// File contents bypass the journal, so what the driver remembers about a
+/// block's on-disk bytes must be dropped when they do.  Otherwise a block that
+/// goes directory -> file data -> identical directory loses the last write.
+#[test]
+fn a_directory_block_reused_after_file_data_is_written_again() {
+    for image_name in ["default.img", "block-4k.img"] {
+        let Some(src) = image(image_name) else {
+            continue;
+        };
+        let dir = TempDir::new().unwrap();
+        let work = fresh_copy(&src, &dir, "work.img");
+        {
+            let mut fs = open_rw(&work);
+            let first = fs.mkdir(2, b"d", 0o755).unwrap();
+            fs.flush().unwrap();
+            fs.unlink(2, b"d", first).unwrap();
+            fs.flush().unwrap();
+            let data = vec![0xAA; fs.block_size() as usize];
+            let file = write_file(&mut fs, 2, b"f", &data);
+            fs.flush().unwrap();
+            fs.unlink(2, b"f", file).unwrap();
+            fs.flush().unwrap();
+            fs.mkdir(2, b"d", 0o755).unwrap();
+            fs.flush().unwrap();
+        }
+        {
+            let mut fs = open_ro(&work);
+            let again = lookup(&mut fs, 2, b"d");
+            assert!(fs.read_dir(again).unwrap().is_empty(), "{image_name}");
+        }
+        fsck(&work);
+    }
+}

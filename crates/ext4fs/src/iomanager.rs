@@ -564,6 +564,8 @@ impl ChannelState {
         if let Some(journal) = self.journal.as_mut() {
             journal.empty_if_live(&mut self.backend, first..first + count)?;
         }
+        // Before the write: even a failed one may have changed the blocks.
+        self.forget(first..first + count);
         self.backend.write_all_at(first * bs, &self.direct_buf)?;
         self.direct_first = None;
         self.direct_buf.clear();
@@ -802,7 +804,20 @@ impl ChannelState {
                     is_data && metadata.as_ref().is_some_and(|map| !map.contains(block))
                 })
             }
-            _ => self.backend.write_all_at(offset, buf),
+            _ => {
+                if bs != 0 && !buf.is_empty() {
+                    self.forget(offset / bs..(offset + buf.len() as u64).div_ceil(bs));
+                }
+                self.backend.write_all_at(offset, buf)
+            }
+        }
+    }
+
+    /// Drop what is known about blocks that are written around the
+    /// transaction.  A stale entry makes a later commit skip a real change.
+    fn forget(&mut self, blocks: std::ops::Range<u64>) {
+        for block in blocks {
+            self.shadow.remove(&block);
         }
     }
 
