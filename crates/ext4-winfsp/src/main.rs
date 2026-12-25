@@ -5,8 +5,10 @@ mod control;
 mod driver;
 mod fstab;
 mod map;
+mod session;
 mod winvol;
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -738,14 +740,19 @@ fn cmd_mount(
     if let Some(letter) = icon_letter {
         remove_drive_icon(letter);
     }
-    println!("unmounted {}", source.describe());
+    // Dropping the host closes the filesystem, which marks the volume clean.
+    drop(host);
+    // Not `println!`: at shutdown whoever reads our output may be gone.
+    let _ = writeln!(std::io::stdout(), "unmounted {}", source.describe());
+    session::closed();
     Ok(())
 }
 
-/// Signals that a mount should stop: Ctrl+C, or `ext4-winfsp unmount <pid>`.
+/// Signals that a mount should stop: Ctrl+C, `ext4-winfsp unmount <pid>`, or
+/// the end of the Windows session.
 ///
 /// The WinFsp dispatcher runs on its own threads and `start` returns
-/// immediately, so the mount process must block on something.  Both paths
+/// immediately, so the mount process must block on something.  All of these
 /// only poke a channel; the teardown happens on the main thread so the
 /// filesystem is flushed and marked clean.
 fn stop_signals() -> std::sync::mpsc::Receiver<()> {
@@ -754,9 +761,15 @@ fn stop_signals() -> std::sync::mpsc::Receiver<()> {
 
     static SIGNAL: OnceLock<mpsc::Sender<()>> = OnceLock::new();
 
-    unsafe extern "system" fn handler(_ctrl: u32) -> i32 {
+    unsafe extern "system" fn handler(ctrl: u32) -> i32 {
+        use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
         if let Some(tx) = SIGNAL.get() {
             let _ = tx.send(());
+        }
+        // For anything but Ctrl+C and Ctrl+Break (a closed console window,
+        // say) returning ends the process, so wait for the unmount first.
+        if ctrl != CTRL_C_EVENT && ctrl != CTRL_BREAK_EVENT {
+            session::wait_until_closed();
         }
         1 // handled; keep the process alive long enough to unmount
     }
@@ -765,12 +778,13 @@ fn stop_signals() -> std::sync::mpsc::Receiver<()> {
     let _ = SIGNAL.set(tx.clone());
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(handler), 1);
-        // Ask to be told about logoff/shutdown before most other processes,
-        // and do not let Windows display a "blocked shutdown" prompt: the
-        // teardown is quick, and a hard kill is now survivable thanks to the
-        // journal.
-        windows_sys::Win32::System::Threading::SetProcessShutdownParameters(0x3FF, 0x1);
+        // Be told about logoff/shutdown after other programs (0x100 is the
+        // last application level), so they can still save to the volume, and
+        // do not let Windows display a "blocked shutdown" prompt: the teardown
+        // is quick, and a hard kill is survivable thanks to the journal.
+        windows_sys::Win32::System::Threading::SetProcessShutdownParameters(0x100, 0x1);
     }
+    session::watch(tx.clone());
 
     if let Some(handle) = create_stop_event() {
         let tx = tx.clone();

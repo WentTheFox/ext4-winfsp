@@ -16,6 +16,7 @@ ext4-winfsp mount disk.img X: --partition 2   # a partition inside a full-disk i
 ext4-winfsp mount \\.\G: X:               # a volume/partition handle (no admin needed)
 ext4-winfsp mount --disk 1 --partition 2 Y:
 ext4-winfsp unmount                       # stop the running mount (Ctrl+C works too)
+                                          # shutting down or logging off unmounts too
 ```
 
 ## Download
