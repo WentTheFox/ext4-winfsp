@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.1](https://github.com/WentTheFox/ext4-winfsp/compare/ext4-winfsp-v0.4.0...ext4-winfsp-v0.4.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* don't lose a metadata write to a block that held file data ([38811fe](https://github.com/WentTheFox/ext4-winfsp/commit/38811fed601b23c47230c9531de3f4240b74da7e))
+* unmount cleanly when Windows shuts down or the user logs off ([b7d5fed](https://github.com/WentTheFox/ext4-winfsp/commit/b7d5fed3080f69a1a7a32c46491373a25b3db7ca))
+
 ## [0.4.0](https://github.com/WentTheFox/ext4-winfsp/compare/ext4-winfsp-v0.3.1...ext4-winfsp-v0.4.0) (2026-12-17)
 
 
